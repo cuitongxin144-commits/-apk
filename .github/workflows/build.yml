@@ -23,13 +23,19 @@ jobs:
           cat xiangqi_source.part* > /tmp/xiangqi_android_source.zip
           unzip -q /tmp/xiangqi_android_source.zip -d /tmp/xiangqi_src
           cp -a /tmp/xiangqi_src/xiangqi_android/. .
-      - name: Patch build.gradle
+      - name: Patch project
         run: |
           sed -i 's/\.copyTo(/.transferTo(/g' app/build.gradle
-          sed -i 's/VERSION_1_8/VERSION_17/g' app/build.gradle
-          sed -i "s/jvmTarget *= *['\"]1\.8['\"]/jvmTarget = '17'/g" app/build.gradle
           echo "kotlin.jvm.target.validation.mode=warning" >> gradle.properties
-          sed -n '1,60p' app/build.gradle
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mv app/src/main/assets/engine/pikafish app/src/main/jniLibs/arm64-v8a/libpikafish.so
+          P=app/src/main/java/com/hxe/xiangqi/Pikafish.kt
+          sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' $P
+          sed -i '/engine\/pikafish")/d' $P
+          sed -i 's|\.directory(bin\.parentFile)|.directory(File(context.filesDir, "engine"))|' $P
+          sed -i "s|androidResources { noCompress += \['nnue'\] }|androidResources { noCompress += ['nnue'] }\n    packaging { jniLibs { useLegacyPackaging = true } }|" app/build.gradle
+          sed -i 's|<application |<application android:extractNativeLibs="true" |' app/src/main/AndroidManifest.xml
+          sed -n '17,24p' $P
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses >/dev/null || true
       - name: Build debug APK
