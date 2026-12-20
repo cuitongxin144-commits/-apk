@@ -1,0 +1,849 @@
+name: Build Xiangqi APK v2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - name: Reassemble project source archive
+        run: |
+          cat xiangqi_source.part* > /tmp/xiangqi_android_source.zip
+          unzip -q /tmp/xiangqi_android_source.zip -d /tmp/xiangqi_src
+          cp -a /tmp/xiangqi_src/xiangqi_android/. .
+      - name: Patch project
+        run: |
+          sed -i 's/\.copyTo(/.transferTo(/g' app/build.gradle
+          echo "kotlin.jvm.target.validation.mode=warning" >> gradle.properties
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mv app/src/main/assets/engine/pikafish app/src/main/jniLibs/arm64-v8a/libpikafish.so
+          D=app/src/main/java/com/hxe/xiangqi
+          P=$D/Pikafish.kt
+          sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' $P
+          sed -i '/engine\/pikafish")/d' $P
+          sed -i 's|\.directory(bin\.parentFile)|.directory(File(context.filesDir, "engine"))|' $P
+          sed -i "s|androidResources { noCompress += \['nnue'\] }|androidResources { noCompress += ['nnue'] }\n    packaging { jniLibs { useLegacyPackaging = true } }|" app/build.gradle
+          sed -i 's|<application |<application android:extractNativeLibs="true" |' app/src/main/AndroidManifest.xml
+          cat > $D/XqLogic.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import kotlin.math.abs
+
+          class Position(val b: Array<CharArray>, var red: Boolean) {
+              fun copy(): Position = Position(Array(10) { b[it].clone() }, red)
+
+              fun toFen(): String {
+                  val sb = StringBuilder()
+                  for (r in 0 until 10) {
+                      var empty = 0
+                      for (c in 0 until 9) {
+                          val p = b[r][c]
+                          if (p == ' ') {
+                              empty++
+                          } else {
+                              if (empty > 0) { sb.append(empty); empty = 0 }
+                              sb.append(p)
+                          }
+                      }
+                      if (empty > 0) sb.append(empty)
+                      if (r < 9) sb.append('/')
+                  }
+                  sb.append(if (red) " w - - 0 1" else " b - - 0 1")
+                  return sb.toString()
+              }
+
+              fun apply(m: String): Boolean {
+                  val v = parseMove(m) ?: return false
+                  val p = b[v[0]][v[1]]
+                  if (p == ' ') return false
+                  b[v[2]][v[3]] = p
+                  b[v[0]][v[1]] = ' '
+                  red = !red
+                  return true
+              }
+
+              fun targets(r: Int, c: Int): List<IntArray> {
+                  val p = b[r][c]
+                  if (p == ' ') return emptyList()
+                  val mine = isRed(p)
+                  val out = ArrayList<IntArray>()
+                  fun can(rr: Int, cc: Int): Boolean =
+                      rr in 0..9 && cc in 0..8 && (b[rr][cc] == ' ' || isRed(b[rr][cc]) != mine)
+                  fun add(rr: Int, cc: Int) { if (can(rr, cc)) out.add(intArrayOf(rr, cc)) }
+                  when (p.lowercaseChar()) {
+                      'r' -> for (d in DIRS) {
+                          var rr = r + d[0]
+                          var cc = c + d[1]
+                          while (rr in 0..9 && cc in 0..8) {
+                              if (b[rr][cc] == ' ') {
+                                  out.add(intArrayOf(rr, cc))
+                              } else {
+                                  if (can(rr, cc)) out.add(intArrayOf(rr, cc))
+                                  break
+                              }
+                              rr += d[0]
+                              cc += d[1]
+                          }
+                      }
+                      'c' -> for (d in DIRS) {
+                          var rr = r + d[0]
+                          var cc = c + d[1]
+                          var jumped = false
+                          while (rr in 0..9 && cc in 0..8) {
+                              if (b[rr][cc] == ' ') {
+                                  if (!jumped) out.add(intArrayOf(rr, cc))
+                              } else if (!jumped) {
+                                  jumped = true
+                              } else {
+                                  if (can(rr, cc)) out.add(intArrayOf(rr, cc))
+                                  break
+                              }
+                              rr += d[0]
+                              cc += d[1]
+                          }
+                      }
+                      'n' -> for (h in HORSE) {
+                          val lr = r + h[0]
+                          val lc = c + h[1]
+                          if (lr in 0..9 && lc in 0..8 && b[lr][lc] == ' ') add(r + h[2], c + h[3])
+                      }
+                      'b' -> for (dr in intArrayOf(-2, 2)) for (dc in intArrayOf(-2, 2)) {
+                          val tr = r + dr
+                          val tc = c + dc
+                          if (tr in 0..9 && tc in 0..8 && b[r + dr / 2][c + dc / 2] == ' ') {
+                              val okSide = if (mine) tr >= 5 else tr <= 4
+                              if (okSide) add(tr, tc)
+                          }
+                      }
+                      'a' -> for (dr in intArrayOf(-1, 1)) for (dc in intArrayOf(-1, 1)) {
+                          val tr = r + dr
+                          val tc = c + dc
+                          if (inPalace(tr, tc, mine)) add(tr, tc)
+                      }
+                      'k' -> for (d in DIRS) {
+                          val tr = r + d[0]
+                          val tc = c + d[1]
+                          if (inPalace(tr, tc, mine)) add(tr, tc)
+                      }
+                      else -> {
+                          val fr = if (mine) -1 else 1
+                          add(r + fr, c)
+                          val crossed = if (mine) r <= 4 else r >= 5
+                          if (crossed) { add(r, c - 1); add(r, c + 1) }
+                      }
+                  }
+                  return out
+              }
+
+              private fun inPalace(r: Int, c: Int, redSide: Boolean): Boolean =
+                  c in 3..5 && (if (redSide) r in 7..9 else r in 0..2)
+
+              fun chinese(m: String): String {
+                  val v = parseMove(m) ?: return m
+                  val r1 = v[0]; val c1 = v[1]; val r2 = v[2]; val c2 = v[3]
+                  val p = b[r1][c1]
+                  if (p == ' ') return m
+                  val mine = isRed(p)
+                  val t = p.lowercaseChar()
+                  fun num(n: Int): String = if (mine) RED_NUM[n - 1].toString() else BLACK_NUM[n - 1].toString()
+                  fun colNum(c: Int): String = num(if (mine) 9 - c else c + 1)
+                  val name = pieceText(p)
+                  val same = ArrayList<Int>()
+                  for (r in 0 until 10) if (b[r][c1] == p) same.add(r)
+                  val head: String
+                  if (same.size > 1 && t != 'k') {
+                      val ordered = if (mine) same.sorted() else same.sortedDescending()
+                      val idx = ordered.indexOf(r1)
+                      val n = ordered.size
+                      val label = when {
+                          idx == 0 -> "前"
+                          idx == n - 1 -> "后"
+                          n == 3 -> "中"
+                          else -> RED_NUM[idx].toString()
+                      }
+                      head = label + name
+                  } else {
+                      head = name + colNum(c1)
+                  }
+                  val forward = if (mine) r2 < r1 else r2 > r1
+                  val act = if (r1 == r2) "平" else if (forward) "进" else "退"
+                  val straight = t == 'r' || t == 'c' || t == 'p' || t == 'k'
+                  val tail = if (straight && act != "平") num(abs(r2 - r1)) else colNum(c2)
+                  return head + act + tail
+              }
+
+              companion object {
+                  const val START = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
+                  private const val RED_NUM = "一二三四五六七八九"
+                  private const val BLACK_NUM = "１２３４５６７８９"
+                  private val DIRS = arrayOf(intArrayOf(-1, 0), intArrayOf(1, 0), intArrayOf(0, -1), intArrayOf(0, 1))
+                  private val HORSE = arrayOf(
+                      intArrayOf(-1, 0, -2, -1), intArrayOf(-1, 0, -2, 1),
+                      intArrayOf(1, 0, 2, -1), intArrayOf(1, 0, 2, 1),
+                      intArrayOf(0, -1, -1, -2), intArrayOf(0, -1, 1, -2),
+                      intArrayOf(0, 1, -1, 2), intArrayOf(0, 1, 1, 2)
+                  )
+
+                  fun start(): Position = fromFen(START)!!
+
+                  fun isRed(p: Char): Boolean = p in 'A'..'Z'
+
+                  fun pieceText(p: Char): String {
+                      val red = isRed(p)
+                      return when (p.lowercaseChar()) {
+                          'r' -> "车"
+                          'n' -> "马"
+                          'b' -> if (red) "相" else "象"
+                          'a' -> if (red) "仕" else "士"
+                          'k' -> if (red) "帅" else "将"
+                          'c' -> "炮"
+                          else -> if (red) "兵" else "卒"
+                      }
+                  }
+
+                  fun uci(r1: Int, c1: Int, r2: Int, c2: Int): String =
+                      "" + ('a' + c1) + (9 - r1) + ('a' + c2) + (9 - r2)
+
+                  fun parseMove(m: String): IntArray? {
+                      if (m.length < 4) return null
+                      val c1 = m[0] - 'a'
+                      val r1 = 9 - (m[1] - '0')
+                      val c2 = m[2] - 'a'
+                      val r2 = 9 - (m[3] - '0')
+                      if (c1 !in 0..8 || c2 !in 0..8 || r1 !in 0..9 || r2 !in 0..9) return null
+                      return intArrayOf(r1, c1, r2, c2)
+                  }
+
+                  fun fromFen(fen: String): Position? {
+                      val parts = fen.trim().split(Regex("\\s+"))
+                      val rows = parts[0].split("/")
+                      if (rows.size != 10) return null
+                      val b = Array(10) { CharArray(9) { ' ' } }
+                      for (r in 0 until 10) {
+                          var c = 0
+                          for (ch in rows[r]) {
+                              if (ch.isDigit()) {
+                                  c += ch - '0'
+                              } else {
+                                  if (c >= 9 || "rnbakcpRNBAKCP".indexOf(ch) < 0) return null
+                                  b[r][c] = ch
+                                  c++
+                              }
+                          }
+                          if (c != 9) return null
+                      }
+                      val red = parts.getOrNull(1) != "b"
+                      return Position(b, red)
+                  }
+              }
+          }
+          EOF_KT
+          cat > $D/BoardView.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.Typeface
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.atan2
+          import kotlin.math.cos
+          import kotlin.math.max
+          import kotlin.math.roundToInt
+          import kotlin.math.sin
+
+          class BoardView(context: Context) : View(context) {
+              private var pos: Position = Position.start()
+              var flipped: Boolean = false
+                  set(v) { field = v; invalidate() }
+              var onMoved: ((String) -> Unit)? = null
+              private var chosen = ""
+              private var best = ""
+              private var sel: IntArray? = null
+              private var tg: List<IntArray> = emptyList()
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var cell = 0f
+              private var mg = 0f
+
+              fun currentPosition(): Position = pos
+
+              fun setPosition(p: Position) {
+                  pos = p; sel = null; tg = emptyList(); chosen = ""; best = ""; invalidate()
+              }
+
+              fun showMoves(chosenMove: String, bestMove: String) {
+                  chosen = chosenMove; best = bestMove; invalidate()
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val w = View.MeasureSpec.getSize(widthMeasureSpec)
+                  val c = w / 9.2f
+                  setMeasuredDimension(w, (c * 10.2f).toInt())
+              }
+
+              private fun sx(c: Int): Float = mg + (if (flipped) 8 - c else c) * cell
+              private fun sy(r: Int): Float = mg + (if (flipped) 9 - r else r) * cell
+              private fun gx(c: Int): Float = mg + c * cell
+              private fun gy(r: Int): Float = mg + r * cell
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  cell = w / 9.2f
+                  mg = cell * 0.6f
+                  paint.style = Paint.Style.FILL
+                  paint.color = Color.rgb(235, 201, 134)
+                  canvas.drawRect(0f, 0f, w, height.toFloat(), paint)
+
+                  paint.style = Paint.Style.STROKE
+                  paint.color = Color.rgb(91, 58, 18)
+                  paint.strokeWidth = max(1.5f, cell * 0.035f)
+                  for (r in 0..9) canvas.drawLine(gx(0), gy(r), gx(8), gy(r), paint)
+                  canvas.drawLine(gx(0), gy(0), gx(0), gy(9), paint)
+                  canvas.drawLine(gx(8), gy(0), gx(8), gy(9), paint)
+                  for (c in 1..7) {
+                      canvas.drawLine(gx(c), gy(0), gx(c), gy(4), paint)
+                      canvas.drawLine(gx(c), gy(5), gx(c), gy(9), paint)
+                  }
+                  canvas.drawLine(gx(3), gy(0), gx(5), gy(2), paint)
+                  canvas.drawLine(gx(5), gy(0), gx(3), gy(2), paint)
+                  canvas.drawLine(gx(3), gy(7), gx(5), gy(9), paint)
+                  canvas.drawLine(gx(5), gy(7), gx(3), gy(9), paint)
+
+                  paint.style = Paint.Style.FILL
+                  paint.textAlign = Paint.Align.CENTER
+                  paint.typeface = Typeface.DEFAULT_BOLD
+                  paint.textSize = cell * 0.5f
+                  paint.color = Color.rgb(138, 90, 31)
+                  val fm = paint.fontMetrics
+                  val riverY = gy(4) + cell / 2 - (fm.ascent + fm.descent) / 2
+                  canvas.drawText("楚河", gx(2), riverY, paint)
+                  canvas.drawText("汉界", gx(6), riverY, paint)
+
+                  // last-selected highlight
+                  val s = sel
+                  for (r in 0..9) for (c in 0..8) {
+                      val p = pos.b[r][c]
+                      if (p == ' ') continue
+                      val x = sx(c); val y = sy(r)
+                      val rad = cell * 0.43f
+                      paint.style = Paint.Style.FILL
+                      paint.color = Color.rgb(252, 240, 208)
+                      canvas.drawCircle(x, y, rad, paint)
+                      val col = if (Position.isRed(p)) Color.rgb(198, 40, 40) else Color.rgb(17, 17, 17)
+                      paint.style = Paint.Style.STROKE
+                      paint.strokeWidth = cell * 0.05f
+                      paint.color = col
+                      canvas.drawCircle(x, y, rad, paint)
+                      paint.style = Paint.Style.FILL
+                      paint.textSize = cell * 0.52f
+                      val f2 = paint.fontMetrics
+                      canvas.drawText(Position.pieceText(p), x, y - (f2.ascent + f2.descent) / 2, paint)
+                  }
+                  if (s != null) {
+                      paint.style = Paint.Style.STROKE
+                      paint.strokeWidth = cell * 0.07f
+                      paint.color = Color.rgb(37, 99, 235)
+                      canvas.drawCircle(sx(s[1]), sy(s[0]), cell * 0.47f, paint)
+                      paint.style = Paint.Style.FILL
+                      paint.color = Color.argb(200, 37, 99, 235)
+                      for (t in tg) canvas.drawCircle(sx(t[1]), sy(t[0]), cell * 0.13f, paint)
+                  }
+                  if (best.isNotEmpty() && best != chosen) arrow(canvas, best, Color.argb(190, 37, 99, 235), cell * 0.07f)
+                  if (chosen.isNotEmpty()) arrow(canvas, chosen, Color.argb(220, 22, 163, 74), cell * 0.11f)
+              }
+
+              private fun arrow(canvas: Canvas, mv: String, color: Int, width: Float) {
+                  val v = Position.parseMove(mv) ?: return
+                  val x1 = sx(v[1]); val y1 = sy(v[0]); val x2 = sx(v[3]); val y2 = sy(v[2])
+                  val ang = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+                  val hl = cell * 0.42f
+                  paint.style = Paint.Style.STROKE
+                  paint.strokeCap = Paint.Cap.ROUND
+                  paint.strokeWidth = width
+                  paint.color = color
+                  val ex = x2 - (cos(ang) * hl * 0.7).toFloat()
+                  val ey = y2 - (sin(ang) * hl * 0.7).toFloat()
+                  canvas.drawLine(x1, y1, ex, ey, paint)
+                  canvas.drawCircle(x1, y1, cell * 0.12f, paint)
+                  paint.style = Paint.Style.FILL
+                  val path = Path()
+                  path.moveTo(x2, y2)
+                  path.lineTo(x2 - (cos(ang - 0.45) * hl).toFloat(), y2 - (sin(ang - 0.45) * hl).toFloat())
+                  path.lineTo(x2 - (cos(ang + 0.45) * hl).toFloat(), y2 - (sin(ang + 0.45) * hl).toFloat())
+                  path.close()
+                  canvas.drawPath(path, paint)
+              }
+
+              private fun clearSel() { sel = null; tg = emptyList(); invalidate() }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action != MotionEvent.ACTION_UP) return true
+                  if (cell <= 0f) return true
+                  var c = ((e.x - mg) / cell).roundToInt()
+                  var r = ((e.y - mg) / cell).roundToInt()
+                  if (c !in 0..8 || r !in 0..9) { clearSel(); return true }
+                  if (flipped) { c = 8 - c; r = 9 - r }
+                  val s = sel
+                  val p = pos.b[r][c]
+                  if (s != null && tg.any { it[0] == r && it[1] == c }) {
+                      val mv = Position.uci(s[0], s[1], r, c)
+                      pos.apply(mv)
+                      sel = null; tg = emptyList(); chosen = ""; best = ""
+                      invalidate()
+                      onMoved?.invoke(mv)
+                  } else if (p != ' ' && Position.isRed(p) == pos.red) {
+                      sel = intArrayOf(r, c)
+                      tg = pos.targets(r, c)
+                      invalidate()
+                  } else {
+                      clearSel()
+                  }
+                  return true
+              }
+          }
+          EOF_KT
+          cat > $D/FloatingService.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.util.concurrent.Executors
+          import kotlin.math.abs
+
+          class FloatingService : Service() {
+              private var wm: WindowManager? = null
+              private var root: View? = null
+              private lateinit var engine: Pikafish
+              private lateinit var board: BoardView
+              private lateinit var info: TextView
+              private lateinit var params: WindowManager.LayoutParams
+              private lateinit var box: LinearLayout
+              private lateinit var full: LinearLayout
+              private lateinit var mini: TextView
+              private val ui = Handler(Looper.getMainLooper())
+              private val pool = Executors.newSingleThreadExecutor()
+              private val history = ArrayList<String>()
+              private var curFen = Position.START
+              private var gen = 0
+              private var sizeIdx = 2
+              private val sizes = floatArrayOf(0.4f, 0.55f, 0.75f, 0.95f)
+              private val prefs by lazy { getSharedPreferences("xiangqi", MODE_PRIVATE) }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun chip(label: String, weight: Float, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 12f
+                  t.gravity = Gravity.CENTER
+                  t.setBackgroundColor(Color.rgb(51, 65, 85))
+                  t.setPadding(dp(6), dp(7), dp(6), dp(7))
+                  t.setOnClickListener { onClick() }
+                  val lp = if (weight > 0f) LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight)
+                      else LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  lp.setMargins(dp(2), dp(2), dp(2), dp(2))
+                  t.layoutParams = lp
+                  return t
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val channel = "xiangqi_overlay"
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(NotificationChannel(channel, "象棋助手", NotificationManager.IMPORTANCE_LOW))
+                  }
+                  val notification = if (Build.VERSION.SDK_INT >= 26)
+                      Notification.Builder(this, channel).setContentTitle("象棋 AI 助手运行中").setSmallIcon(android.R.drawable.ic_menu_compass).build()
+                  else
+                      Notification.Builder(this).setContentTitle("象棋 AI 助手运行中").setSmallIcon(android.R.drawable.ic_menu_compass).build()
+                  startForeground(7, notification)
+
+                  engine = Pikafish(applicationContext)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  curFen = prefs.getString("fen", Position.START) ?: Position.START
+
+                  box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(dp(6), dp(4), dp(6), dp(6))
+                  box.setBackgroundColor(Color.argb(238, 23, 32, 51))
+
+                  full = LinearLayout(this)
+                  full.orientation = LinearLayout.VERTICAL
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.HORIZONTAL
+                  header.gravity = Gravity.CENTER_VERTICAL
+                  val title = TextView(this)
+                  title.text = "☰ 象棋AI（按住此处拖动）"
+                  title.setTextColor(Color.WHITE)
+                  title.textSize = 12f
+                  header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  header.addView(chip("大小", 0f) { cycleSize() })
+                  header.addView(chip("缩小", 0f) { setMini(true) })
+                  header.addView(chip("关闭", 0f) { stopSelf() })
+                  full.addView(header)
+
+                  info = TextView(this)
+                  info.setTextColor(Color.WHITE)
+                  info.textSize = 14f
+                  info.setPadding(dp(2), dp(4), dp(2), dp(4))
+                  info.text = "点棋子再点落点即可走棋；走完自动给出推荐。"
+                  full.addView(info)
+
+                  val body = LinearLayout(this)
+                  body.orientation = LinearLayout.VERTICAL
+                  board = BoardView(this)
+                  board.setPosition(Position.fromFen(curFen) ?: Position.start())
+                  board.onMoved = { _ ->
+                      history.add(curFen)
+                      curFen = board.currentPosition().toFen()
+                      analyse()
+                  }
+                  body.addView(board, LinearLayout.LayoutParams(boardWidth(), ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.addView(chip("分析", 1f) { analyse() })
+                  row.addView(chip("撤销", 1f) { undo() })
+                  row.addView(chip("翻转", 1f) { board.flipped = !board.flipped })
+                  row.addView(chip("同步", 1f) { syncFen() })
+                  row.addView(chip("复位", 1f) { resetBoard() })
+                  row.addView(chip("控制台", 1.2f) {
+                      startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  })
+                  body.addView(row)
+                  full.addView(body)
+                  box.addView(full)
+
+                  mini = TextView(this)
+                  mini.text = "象棋AI"
+                  mini.setTextColor(Color.WHITE)
+                  mini.textSize = 15f
+                  mini.gravity = Gravity.CENTER
+                  mini.setBackgroundColor(Color.argb(235, 23, 32, 51))
+                  mini.setPadding(dp(12), dp(9), dp(12), dp(9))
+                  mini.visibility = View.GONE
+                  box.addView(mini)
+
+                  params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  params.gravity = Gravity.TOP or Gravity.START
+                  params.x = dp(8)
+                  params.y = dp(80)
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+                  box.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = params.x; oy = params.y; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = ox + (e.rawX - sx).toInt()
+                              params.y = oy + (e.rawY - sy).toInt()
+                              wm?.updateViewLayout(box, params)
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+                  root = box
+                  var moved = false
+                  mini.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = params.x; oy = params.y; moved = false; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (abs(e.rawX - sx) > dp(6) || abs(e.rawY - sy) > dp(6)) moved = true
+                              params.x = ox + (e.rawX - sx).toInt()
+                              params.y = oy + (e.rawY - sy).toInt()
+                              wm?.updateViewLayout(box, params)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> { if (!moved) setMini(false); true }
+                          else -> false
+                      }
+                  }
+                  wm?.addView(box, params)
+                  analyse()
+              }
+
+              private fun boardWidth(): Int = (resources.displayMetrics.widthPixels * sizes[sizeIdx]).toInt()
+
+              private fun cycleSize() {
+                  sizeIdx = (sizeIdx + 1) % sizes.size
+                  board.layoutParams = LinearLayout.LayoutParams(boardWidth(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                  board.requestLayout()
+              }
+
+              private fun setMini(on: Boolean) {
+                  full.visibility = if (on) View.GONE else View.VISIBLE
+                  mini.visibility = if (on) View.VISIBLE else View.GONE
+                  box.setBackgroundColor(if (on) Color.TRANSPARENT else Color.argb(238, 23, 32, 51))
+                  if (on) box.setPadding(0, 0, 0, 0) else box.setPadding(dp(6), dp(4), dp(6), dp(6))
+              }
+
+              private fun side(p: Position): String = if (p.red) "红方" else "黑方"
+
+              private fun analyse() {
+                  val p = board.currentPosition().copy()
+                  val fen = p.toFen()
+                  val my = ++gen
+                  info.text = side(p) + "思考中……"
+                  mini.text = "思考中…"
+                  board.showMoves("", "")
+                  val level = prefs.getInt("level", 7)
+                  val err = prefs.getInt("mistake", 35)
+                  val style = prefs.getString("style", "均衡型") ?: "均衡型"
+                  val secs = prefs.getInt("seconds", 2)
+                  pool.execute {
+                      if (my == gen) {
+                          val r = engine.analyse(fen, level, err, style, secs)
+                          ui.post { if (my == gen && root != null) show(p, r) }
+                      }
+                  }
+              }
+
+              private fun show(p: Position, r: EngineResult) {
+                  if (r.chosenMove.isBlank()) {
+                      info.text = r.message
+                      return
+                  }
+                  board.showMoves(r.chosenMove, r.bestMove)
+                  mini.text = side(p).substring(0, 1) + " " + p.chinese(r.chosenMove)
+                  val sb = StringBuilder()
+                  sb.append(side(p)).append("推荐：").append(p.chinese(r.chosenMove))
+                  if (r.bestMove.isNotBlank() && r.bestMove != r.chosenMove) {
+                      sb.append("\n引擎最佳：").append(p.chinese(r.bestMove))
+                  }
+                  info.text = sb.toString()
+              }
+
+              private fun undo() {
+                  if (history.isEmpty()) { info.text = "已经是起点，无法撤销。"; return }
+                  curFen = history.removeAt(history.size - 1)
+                  board.setPosition(Position.fromFen(curFen) ?: Position.start())
+                  analyse()
+              }
+
+              private fun resetBoard() {
+                  history.clear()
+                  curFen = Position.START
+                  board.setPosition(Position.start())
+                  analyse()
+              }
+
+              private fun syncFen() {
+                  val f = prefs.getString("fen", Position.START) ?: Position.START
+                  val p = Position.fromFen(f)
+                  if (p == null) { info.text = "控制台里的 FEN 格式不对。"; return }
+                  history.clear()
+                  curFen = f
+                  board.setPosition(p)
+                  analyse()
+              }
+
+              override fun onDestroy() {
+                  gen++
+                  pool.shutdownNow()
+                  try { root?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  root = null
+                  try { engine.close() } catch (_: Exception) {}
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF_KT
+          cat > $D/MainActivity.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+
+          private const val DEFAULT_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
+
+          class MainActivity : Activity() {
+              private val levels = listOf("1 新手", "2 入门", "3 初级", "4 普通", "5 中级", "6 中高级", "7 业余高手", "8 强业余", "9 职业级", "10 顶尖")
+              private lateinit var levelSpinner: Spinner
+              private lateinit var opponentSpinner: Spinner
+              private lateinit var styleSpinner: Spinner
+              private lateinit var mistake: SeekBar
+              private lateinit var fen: EditText
+              private lateinit var status: TextView
+              private lateinit var result: TextView
+              private lateinit var adaptive: CheckBox
+              private lateinit var engine: Pikafish
+              private lateinit var board: BoardView
+              private val prefs by lazy { getSharedPreferences("xiangqi", MODE_PRIVATE) }
+              private var currentLevel = 7
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  engine = Pikafish(this)
+                  currentLevel = prefs.getInt("level", 7)
+                  buildUi()
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(22, 18, 22, 24); setBackgroundColor(Color.rgb(248,250,252)) }
+                  val scroll = ScrollView(this); scroll.addView(root)
+                  setContentView(scroll)
+                  root.addView(text("象棋真人 AI 助手", 25, Color.rgb(15,23,42), true))
+                  root.addView(text("本地 Pikafish 引擎 · ARM64", 13, Color.GRAY))
+                  root.addView(section("AI 棋力等级"))
+                  levelSpinner = spinner(levels, currentLevel - 1); root.addView(levelSpinner)
+                  levelSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) { prefs.edit().putInt("level", i + 1).apply() }
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  root.addView(section("对手水平（用于让子建议）"))
+                  opponentSpinner = spinner(levels, 4); root.addView(opponentSpinner)
+                  root.addView(section("AI 棋风"))
+                  val styles = listOf("均衡型", "激进型", "稳健型", "战术型", "控制型")
+                  styleSpinner = spinner(styles, styles.indexOf(prefs.getString("style", "均衡型") ?: "均衡型").coerceAtLeast(0)); root.addView(styleSpinner)
+                  styleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) { prefs.edit().putString("style", styles[i]).apply() }
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  root.addView(section("模拟判断失误：${prefs.getInt("mistake", 35)}%"))
+                  mistake = SeekBar(this).apply { max = 100; progress = prefs.getInt("mistake",35) }; root.addView(mistake)
+                  mistake.setOnSeekBarChangeListener(object: SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { (root.getChildAt(8) as? TextView)?.text = "模拟判断失误：${p}%" }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) { prefs.edit().putInt("mistake", s?.progress ?: 35).apply() }
+                  })
+                  adaptive = CheckBox(this).apply { text = "根据对局结果自动升降棋力"; isChecked = prefs.getBoolean("adaptive", true); setTextColor(Color.DKGRAY) }; root.addView(adaptive)
+                  root.addView(section("棋盘局面 FEN"))
+                  fen = EditText(this).apply { setText(DEFAULT_FEN); minLines = 2; maxLines = 4; textSize = 12f; setTextColor(Color.DKGRAY); setBackgroundColor(Color.WHITE); setPadding(12,12,12,12); hint = "粘贴当前局面的 FEN" }; root.addView(fen)
+                  val analyse = button("本地引擎分析", Color.rgb(37,99,235)); root.addView(analyse)
+                  analyse.setOnClickListener { runAnalysis() }
+                  result = text("分析结果将在这里显示。", 15, Color.rgb(30,41,59)); result.setPadding(0,14,0,14); root.addView(result)
+                  board = BoardView(this)
+                  board.setPosition(Position.start())
+                  board.onMoved = { _ -> fen.setText(board.currentPosition().toFen()); result.text = "已走子，点「本地引擎分析」查看推荐。" }
+                  root.addView(board, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  root.addView(section("让子建议"))
+                  val handicap = text("选择双方棋力后查看建议。", 14, Color.DKGRAY); root.addView(handicap)
+                  val hbtn = button("计算让子建议", Color.rgb(71,85,105)); root.addView(hbtn)
+                  hbtn.setOnClickListener {
+                      val ai = levelSpinner.selectedItemPosition + 1; val opp = opponentSpinner.selectedItemPosition + 1; val gap = ai - opp
+                      handicap.text = when { gap >= 8 -> "AI 高出很多：建议先让一车；仍明显占优再测试让双车。"; gap >= 5 -> "建议让一车，至少测试 3 盘再调整。"; gap >= 3 -> "建议让一马，观察 3 盘结果。"; gap >= 1 -> "建议让一炮或让先，先尝试让一炮。"; gap == 0 -> "双方档位接近：暂不让子。"; else -> "AI 档位低于对手：不建议让子，可提高 AI 等级。" }
+                  }
+                  root.addView(section("对局反馈 / 自适应"))
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  listOf("我赢了", "平局", "我输了").forEachIndexed { i, label ->
+                      val b = Button(this).apply { text = label; textSize = 12f }
+                      row.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      b.setOnClickListener { recordResult(i) }
+                  }; root.addView(row)
+                  root.addView(section("悬浮助手"))
+                  val overlay = button("开启悬浮窗", Color.rgb(15,118,110)); root.addView(overlay)
+                  overlay.setOnClickListener { startOverlay() }
+                  status = text("状态：等待操作", 12, Color.GRAY); root.addView(status)
+                  root.addView(text("说明：在棋盘上点棋子再点落点即可走棋，对手走了什么就在棋盘上走一步，推荐走法会用绿色箭头标出。暂不支持自动识别屏幕棋盘。", 12, Color.GRAY))
+              }
+
+              private fun runAnalysis() {
+                  val f = fen.text.toString().trim()
+                  val p = Position.fromFen(f)
+                  if (p == null) { result.text = "FEN 格式不正确，请检查输入。"; return }
+                  board.setPosition(p)
+                  prefs.edit().putString("fen", f).apply()
+                  val lvl = levelSpinner.selectedItemPosition + 1
+                  val style = styleSpinner.selectedItem.toString(); val err = mistake.progress
+                  result.text = "正在调用手机本地 Pikafish……"
+                  Thread {
+                      val r = engine.analyse(f, lvl, err, style, 3)
+                      runOnUiThread {
+                          if (r.chosenMove.isBlank()) {
+                              result.text = r.message
+                          } else {
+                              board.showMoves(r.chosenMove, r.bestMove)
+                              val sb = StringBuilder()
+                              sb.append(if (p.red) "红方" else "黑方").append("推荐：").append(p.chinese(r.chosenMove))
+                              if (r.bestMove.isNotBlank() && r.bestMove != r.chosenMove) sb.append("\n引擎最佳：").append(p.chinese(r.bestMove))
+                              sb.append("\n\n候选着法：")
+                              r.candidates.take(5).forEach { sb.append("\n").append(p.chinese(it.move)).append("   ").append(String.format("%+.2f", it.score / 100.0)) }
+                              result.text = sb.toString()
+                          }
+                          status.text = "状态：${if (r.chosenMove.isNotBlank()) "分析完成" else r.message}"
+                      }
+                  }.start()
+              }
+
+              private fun recordResult(outcome: Int) {
+                  if (!adaptive.isChecked) { status.text = "自适应已关闭，仅记录本次结果。"; return }
+                  var l = levelSpinner.selectedItemPosition + 1
+                  l = when(outcome) { 0 -> (l + 1).coerceAtMost(10); 2 -> (l - 1).coerceAtLeast(1); else -> l }
+                  currentLevel = l; levelSpinner.setSelection(l - 1)
+                  prefs.edit().putInt("level", l).putBoolean("adaptive", adaptive.isChecked).apply()
+                  status.text = "已根据结果调整：当前 AI 棋力 ${l}/10"
+              }
+
+              private fun startOverlay() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return
+                  }
+                  if (Position.fromFen(fen.text.toString().trim()) != null) prefs.edit().putString("fen", fen.text.toString().trim()).apply()
+                  if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, FloatingService::class.java)) else startService(Intent(this, FloatingService::class.java))
+                  status.text = "悬浮助手已启动，可切换到其他应用。"
+              }
+
+              private fun text(s: String, size: Int, color: Int, bold: Boolean = false) = TextView(this).apply { text=s; textSize=size.toFloat(); setTextColor(color); if(bold) setTypeface(null, android.graphics.Typeface.BOLD); setPadding(0,6,0,6) }
+              private fun section(s: String) = text(s,16,Color.rgb(30,41,59),true).apply { setPadding(0,16,0,6) }
+              private fun spinner(items: List<String>, selected: Int) = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items); setSelection(selected) }
+              private fun button(s: String, color: Int) = Button(this).apply { text=s; setTextColor(Color.WHITE); setBackgroundColor(color); isAllCaps=false }
+              override fun onDestroy() { engine.close(); super.onDestroy() }
+          }
+          EOF_KT
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses >/dev/null || true
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiangqi-assistant-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
