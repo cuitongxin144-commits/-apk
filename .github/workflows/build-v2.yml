@@ -439,6 +439,7 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.TextView
           import java.util.concurrent.Executors
+          import kotlin.math.abs
 
           class FloatingService : Service() {
               private var wm: WindowManager? = null
@@ -447,15 +448,16 @@ jobs:
               private lateinit var board: BoardView
               private lateinit var info: TextView
               private lateinit var params: WindowManager.LayoutParams
-              private lateinit var body: LinearLayout
+              private lateinit var box: LinearLayout
+              private lateinit var full: LinearLayout
+              private lateinit var mini: TextView
               private val ui = Handler(Looper.getMainLooper())
               private val pool = Executors.newSingleThreadExecutor()
               private val history = ArrayList<String>()
               private var curFen = Position.START
               private var gen = 0
-              private var sizeIdx = 1
-              private var collapsed = false
-              private val sizes = floatArrayOf(0.55f, 0.75f, 0.95f)
+              private var sizeIdx = 2
+              private val sizes = floatArrayOf(0.4f, 0.55f, 0.75f, 0.95f)
               private val prefs by lazy { getSharedPreferences("xiangqi", MODE_PRIVATE) }
 
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -492,11 +494,13 @@ jobs:
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   curFen = prefs.getString("fen", Position.START) ?: Position.START
 
-                  val box = LinearLayout(this)
+                  box = LinearLayout(this)
                   box.orientation = LinearLayout.VERTICAL
                   box.setPadding(dp(6), dp(4), dp(6), dp(6))
                   box.setBackgroundColor(Color.argb(238, 23, 32, 51))
 
+                  full = LinearLayout(this)
+                  full.orientation = LinearLayout.VERTICAL
                   val header = LinearLayout(this)
                   header.orientation = LinearLayout.HORIZONTAL
                   header.gravity = Gravity.CENTER_VERTICAL
@@ -506,18 +510,18 @@ jobs:
                   title.textSize = 12f
                   header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                   header.addView(chip("大小", 0f) { cycleSize() })
-                  header.addView(chip("收起", 0f) { toggleCollapse() })
+                  header.addView(chip("缩小", 0f) { setMini(true) })
                   header.addView(chip("关闭", 0f) { stopSelf() })
-                  box.addView(header)
+                  full.addView(header)
 
                   info = TextView(this)
                   info.setTextColor(Color.WHITE)
                   info.textSize = 14f
                   info.setPadding(dp(2), dp(4), dp(2), dp(4))
                   info.text = "点棋子再点落点即可走棋；走完自动给出推荐。"
-                  box.addView(info)
+                  full.addView(info)
 
-                  body = LinearLayout(this)
+                  val body = LinearLayout(this)
                   body.orientation = LinearLayout.VERTICAL
                   board = BoardView(this)
                   board.setPosition(Position.fromFen(curFen) ?: Position.start())
@@ -539,7 +543,18 @@ jobs:
                       startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                   })
                   body.addView(row)
-                  box.addView(body)
+                  full.addView(body)
+                  box.addView(full)
+
+                  mini = TextView(this)
+                  mini.text = "象棋AI"
+                  mini.setTextColor(Color.WHITE)
+                  mini.textSize = 15f
+                  mini.gravity = Gravity.CENTER
+                  mini.setBackgroundColor(Color.argb(235, 23, 32, 51))
+                  mini.setPadding(dp(12), dp(9), dp(12), dp(9))
+                  mini.visibility = View.GONE
+                  box.addView(mini)
 
                   params = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
@@ -565,6 +580,21 @@ jobs:
                       }
                   }
                   root = box
+                  var moved = false
+                  mini.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = params.x; oy = params.y; moved = false; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (abs(e.rawX - sx) > dp(6) || abs(e.rawY - sy) > dp(6)) moved = true
+                              params.x = ox + (e.rawX - sx).toInt()
+                              params.y = oy + (e.rawY - sy).toInt()
+                              wm?.updateViewLayout(box, params)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> { if (!moved) setMini(false); true }
+                          else -> false
+                      }
+                  }
                   wm?.addView(box, params)
                   analyse()
               }
@@ -577,9 +607,11 @@ jobs:
                   board.requestLayout()
               }
 
-              private fun toggleCollapse() {
-                  collapsed = !collapsed
-                  body.visibility = if (collapsed) View.GONE else View.VISIBLE
+              private fun setMini(on: Boolean) {
+                  full.visibility = if (on) View.GONE else View.VISIBLE
+                  mini.visibility = if (on) View.VISIBLE else View.GONE
+                  box.setBackgroundColor(if (on) Color.TRANSPARENT else Color.argb(238, 23, 32, 51))
+                  if (on) box.setPadding(0, 0, 0, 0) else box.setPadding(dp(6), dp(4), dp(6), dp(6))
               }
 
               private fun side(p: Position): String = if (p.red) "红方" else "黑方"
@@ -589,6 +621,7 @@ jobs:
                   val fen = p.toFen()
                   val my = ++gen
                   info.text = side(p) + "思考中……"
+                  mini.text = "思考中…"
                   board.showMoves("", "")
                   val level = prefs.getInt("level", 7)
                   val err = prefs.getInt("mistake", 35)
@@ -608,6 +641,7 @@ jobs:
                       return
                   }
                   board.showMoves(r.chosenMove, r.bestMove)
+                  mini.text = side(p).substring(0, 1) + " " + p.chinese(r.chosenMove)
                   val sb = StringBuilder()
                   sb.append(side(p)).append("推荐：").append(p.chinese(r.chosenMove))
                   if (r.bestMove.isNotBlank() && r.bestMove != r.chosenMove) {
