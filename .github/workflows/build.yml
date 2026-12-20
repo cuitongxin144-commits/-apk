@@ -23,6 +23,10 @@ jobs:
           cat xiangqi_source.part* > /tmp/xiangqi_android_source.zip
           unzip -q /tmp/xiangqi_android_source.zip -d /tmp/xiangqi_src
           cp -a /tmp/xiangqi_src/xiangqi_android/. .
+      - name: Patch build.gradle
+        run: |
+          sed -i 's/\.copyTo(/.transferTo(/g' app/build.gradle
+          sed -n '20,45p' app/build.gradle
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses >/dev/null || true
       - name: Build debug APK
