@@ -26,7 +26,10 @@ jobs:
       - name: Patch build.gradle
         run: |
           sed -i 's/\.copyTo(/.transferTo(/g' app/build.gradle
-          sed -n '20,45p' app/build.gradle
+          sed -i 's/VERSION_1_8/VERSION_17/g' app/build.gradle
+          sed -i "s/jvmTarget *= *['\"]1\.8['\"]/jvmTarget = '17'/g" app/build.gradle
+          echo "kotlin.jvm.target.validation.mode=warning" >> gradle.properties
+          sed -n '1,60p' app/build.gradle
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses >/dev/null || true
       - name: Build debug APK
