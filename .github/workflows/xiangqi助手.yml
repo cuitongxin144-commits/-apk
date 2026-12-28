@@ -30,12 +30,232 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a
           mv app/src/main/assets/engine/pikafish app/src/main/jniLibs/arm64-v8a/libpikafish.so
           D=app/src/main/java/com/hxe/xiangqi
+          cat > $D/ScreenCaptureService.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+          
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.util.DisplayMetrics
+          
+          class ScreenCaptureService : Service() {
+              companion object {
+                  const val ACTION_START = "com.hxe.xiangqi.action.START_CAPTURE"
+                  const val ACTION_STOP = "com.hxe.xiangqi.action.STOP_CAPTURE"
+                  const val EXTRA_RESULT_CODE = "capture_result_code"
+                  const val EXTRA_RESULT_DATA = "capture_result_data"
+                  private const val CHANNEL_ID = "xiangqi_screen_capture"
+                  private const val NOTIFICATION_ID = 8
+              }
+          
+              private var projection: MediaProjection? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var imageReader: ImageReader? = null
+              private var workerThread: HandlerThread? = null
+              private var workerHandler: Handler? = null
+              @Volatile private var firstFrameReceived = false
+              private var releasing = false
+              private var projectionCallback: MediaProjection.Callback? = null
+          
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+          
+                  // A MediaProjection token is single-use. Never create a second projection
+                  // from the same service instance or reuse an old authorization Intent.
+                  if (projection != null) return START_NOT_STICKY
+          
+                  val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+                  @Suppress("DEPRECATION")
+                  val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                      intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                  } else {
+                      intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+                  }
+          
+                  if (resultCode != android.app.Activity.RESULT_OK || resultData == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+          
+                  createNotificationChannel()
+                  startCaptureForeground("正在启动屏幕捕获…")
+          
+                  try {
+                      val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      val activeProjection = manager.getMediaProjection(resultCode, resultData)
+                      projection = activeProjection
+          
+                      projectionCallback = object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              // Android/system/user stopped projection.
+                              releaseResources(stopProjection = false)
+                              stopSelf()
+                          }
+                      }
+                      activeProjection.registerCallback(projectionCallback!!, Handler(mainLooper))
+          
+                      val metrics = resources.displayMetrics
+                      val width = metrics.widthPixels
+                      val height = metrics.heightPixels
+                      val densityDpi = metrics.densityDpi
+          
+                      workerThread = HandlerThread("XiangqiScreenCapture").also { it.start() }
+                      workerHandler = Handler(workerThread!!.looper)
+                      imageReader = ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
+                      imageReader!!.setOnImageAvailableListener({ reader ->
+                          var image: Image? = null
+                          try {
+                              image = reader.acquireLatestImage()
+                              if (image != null && !firstFrameReceived) {
+                                  firstFrameReceived = true
+                                  updateNotification("屏幕捕获正常：${image.width}×${image.height}")
+                              }
+                          } catch (_: Exception) {
+                              // A dropped frame is harmless; the next frame will be tried.
+                          } finally {
+                              image?.close()
+                          }
+                      }, workerHandler)
+          
+                      virtualDisplay = activeProjection.createVirtualDisplay(
+                          "XiangqiScreenCapture",
+                          width,
+                          height,
+                          densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          imageReader!!.surface,
+                          null,
+                          workerHandler
+                      )
+          
+                      if (virtualDisplay == null) {
+                          throw IllegalStateException("VirtualDisplay 创建失败")
+                      }
+                  } catch (e: Exception) {
+                      updateNotification("屏幕捕获启动失败：${e.javaClass.simpleName}")
+                      releaseResources(stopProjection = true)
+                      stopSelf()
+                  }
+          
+                  return START_NOT_STICKY
+              }
+          
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val manager = getSystemService(NotificationManager::class.java)
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "象棋助手屏幕捕获",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      channel.description = "显示本地屏幕捕获运行状态"
+                      manager.createNotificationChannel(channel)
+                  }
+              }
+          
+              private fun buildNotification(message: String): Notification {
+                  return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, CHANNEL_ID)
+                          .setContentTitle("象棋 AI 助手")
+                          .setContentText(message)
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setOngoing(true)
+                          .build()
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                          .setContentTitle("象棋 AI 助手")
+                          .setContentText(message)
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setOngoing(true)
+                          .build()
+                  }
+              }
+          
+              private fun startCaptureForeground(message: String) {
+                  val notification = buildNotification(message)
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(
+                          NOTIFICATION_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      )
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification)
+                  }
+              }
+          
+              private fun updateNotification(message: String) {
+                  val manager = getSystemService(NotificationManager::class.java)
+                  manager.notify(NOTIFICATION_ID, buildNotification(message))
+              }
+          
+              private fun releaseResources(stopProjection: Boolean) {
+                  if (releasing) return
+                  releasing = true
+          
+                  try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
+                  try { virtualDisplay?.release() } catch (_: Exception) {}
+                  virtualDisplay = null
+                  try { imageReader?.close() } catch (_: Exception) {}
+                  imageReader = null
+          
+                  val oldProjection = projection
+                  projection = null
+                  if (oldProjection != null) {
+                      projectionCallback?.let {
+                          try { oldProjection.unregisterCallback(it) } catch (_: Exception) {}
+                      }
+                      projectionCallback = null
+                      if (stopProjection) {
+                          try { oldProjection.stop() } catch (_: Exception) {}
+                      }
+                  }
+          
+                  try { workerThread?.quitSafely() } catch (_: Exception) {}
+                  workerThread = null
+                  workerHandler = null
+              }
+          
+              override fun onDestroy() {
+                  releaseResources(stopProjection = true)
+                  if (Build.VERSION.SDK_INT >= 24) {
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      stopForeground(true)
+                  }
+                  super.onDestroy()
+              }
+          
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF_KT
           P=$D/Pikafish.kt
           sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' $P
           sed -i '/engine\/pikafish")/d' $P
           sed -i 's|\.directory(bin\.parentFile)|.directory(File(context.filesDir, "engine"))|' $P
           sed -i "s|androidResources { noCompress += \['nnue'\] }|androidResources { noCompress += ['nnue'] }\n    packaging { jniLibs { useLegacyPackaging = true } }|" app/build.gradle
           sed -i 's|<application |<application android:extractNativeLibs="true" |' app/src/main/AndroidManifest.xml
+          sed -i 's|<application |<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />\n    <application |' app/src/main/AndroidManifest.xml
+          sed -i 's|</application>|    <service android:name=".ScreenCaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" />\n</application>|' app/src/main/AndroidManifest.xml
           cat > $D/XqLogic.kt <<'EOF_KT'
           package com.hxe.xiangqi
 
@@ -695,6 +915,7 @@ jobs:
           import android.content.Intent
           import android.graphics.Color
           import android.net.Uri
+          import android.media.projection.MediaProjectionManager
           import android.os.Bundle
           import android.provider.Settings
           import android.view.Gravity
@@ -702,6 +923,7 @@ jobs:
           import android.view.ViewGroup
           import android.widget.*
 
+          private const val SCREEN_CAPTURE_REQUEST = 9041
           private const val DEFAULT_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
 
           class MainActivity : Activity() {
@@ -713,6 +935,7 @@ jobs:
               private lateinit var fen: EditText
               private lateinit var status: TextView
               private lateinit var result: TextView
+              private lateinit var captureStatus: TextView
               private lateinit var adaptive: CheckBox
               private lateinit var engine: Pikafish
               private lateinit var board: BoardView
@@ -782,7 +1005,55 @@ jobs:
                   val overlay = button("开启悬浮窗", Color.rgb(15,118,110)); root.addView(overlay)
                   overlay.setOnClickListener { startOverlay() }
                   status = text("状态：等待操作", 12, Color.GRAY); root.addView(status)
-                  root.addView(text("说明：在棋盘上点棋子再点落点即可走棋，对手走了什么就在棋盘上走一步，推荐走法会用绿色箭头标出。暂不支持自动识别屏幕棋盘。", 12, Color.GRAY))
+
+                  root.addView(section("屏幕捕获（本地处理）"))
+                  val captureRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val startCapture = button("开始屏幕捕获", Color.rgb(37,99,235))
+                  val stopCapture = button("停止捕获", Color.rgb(71,85,105))
+                  captureRow.addView(startCapture, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  captureRow.addView(stopCapture, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(captureRow)
+                  captureStatus = text("捕获状态：尚未启动", 12, Color.GRAY)
+                  root.addView(captureStatus)
+                  startCapture.setOnClickListener { requestScreenCapture() }
+                  stopCapture.setOnClickListener { stopScreenCapture() }
+
+                  root.addView(text("说明：在棋盘上点棋子再点落点即可走棋，对手走了什么就在棋盘上走一步，推荐走法会用绿色箭头标出。", 12, Color.GRAY))
+              }
+
+              private fun requestScreenCapture() {
+                  val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  captureStatus.text = "捕获状态：等待系统授权"
+                  startActivityForResult(manager.createScreenCaptureIntent(), SCREEN_CAPTURE_REQUEST)
+              }
+
+              @Deprecated("使用系统屏幕捕获授权回调")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != SCREEN_CAPTURE_REQUEST) return
+                  if (resultCode != RESULT_OK || data == null) {
+                      captureStatus.text = "捕获状态：未获得屏幕捕获授权"
+                      return
+                  }
+                  val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                      action = ScreenCaptureService.ACTION_START
+                      putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                      putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+                  }
+                  if (android.os.Build.VERSION.SDK_INT >= 26) {
+                      startForegroundService(serviceIntent)
+                  } else {
+                      startService(serviceIntent)
+                  }
+                  captureStatus.text = "捕获状态：正在启动，等待第一帧"
+              }
+
+              private fun stopScreenCapture() {
+                  val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                      action = ScreenCaptureService.ACTION_STOP
+                  }
+                  startService(stopIntent)
+                  captureStatus.text = "捕获状态：已发送停止指令"
               }
 
               private fun runAnalysis() {
