@@ -30,12 +30,908 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a
           mv app/src/main/assets/engine/pikafish app/src/main/jniLibs/arm64-v8a/libpikafish.so
           D=app/src/main/java/com/hxe/xiangqi
+          cat > $D/BoardVision.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /**
+           * Local-only first-pass board locator for the wood-board layout used by
+           * WeChat "天天象棋". It detects the 9x10 grid from dark line projections.
+           *
+           * This deliberately does NOT guess piece identities. A board is reported only
+           * when both axes contain a plausible, near-uniform set of grid lines.
+           */
+          object BoardVision {
+              data class Board(
+                  val left: Int, val top: Int, val right: Int, val bottom: Int,
+                  val xLines: List<Int>, val yLines: List<Int>,
+                  val confidence: Float
+              )
+
+              data class ManualSample(
+                  val intersections: Int,
+                  val redLikePixels: Int,
+                  val darkPixels: Int,
+                  val otherPixels: Int
+              )
+
+              /**
+               * 根据手动校准的四角坐标，对90个棋盘交叉点做局部像素统计。
+               * 仅用于本地诊断，不推断棋子身份，也不改变当前FEN。
+               */
+              fun sampleManual(bitmap: Bitmap, corners: List<android.graphics.PointF>): ManualSample? {
+                  if (corners.size != 4 || bitmap.width < 100 || bitmap.height < 100) return null
+
+                  fun interpolate(a: android.graphics.PointF, b: android.graphics.PointF, t: Float) =
+                      android.graphics.PointF(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+
+                  fun point(u: Float, v: Float): android.graphics.PointF {
+                      val top = interpolate(corners[0], corners[1], u)
+                      val bottom = interpolate(corners[3], corners[2], u)
+                      return interpolate(top, bottom, v)
+                  }
+
+                  val pixels = IntArray(bitmap.width * bitmap.height)
+                  bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                  val spacingX = kotlin.math.hypot(
+                      (corners[1].x - corners[0].x).toDouble(),
+                      (corners[1].y - corners[0].y).toDouble()
+                  ).toFloat() / 8f
+                  val spacingY = kotlin.math.hypot(
+                      (corners[3].x - corners[0].x).toDouble(),
+                      (corners[3].y - corners[0].y).toDouble()
+                  ).toFloat() / 9f
+                  val radius = (min(spacingX, spacingY) * 0.075f).toInt().coerceIn(2, 7)
+
+                  var red = 0
+                  var dark = 0
+                  var other = 0
+                  var valid = 0
+                  for (row in 0..9) {
+                      for (col in 0..8) {
+                          val p = point(col / 8f, row / 9f)
+                          val cx = p.x.toInt()
+                          val cy = p.y.toInt()
+                          if (cx !in 0 until bitmap.width || cy !in 0 until bitmap.height) continue
+                          valid++
+                          for (dy in -radius..radius) {
+                              for (dx in -radius..radius) {
+                                  if (dx * dx + dy * dy > radius * radius) continue
+                                  val x = cx + dx
+                                  val y = cy + dy
+                                  if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) continue
+                                  val color = pixels[y * bitmap.width + x]
+                                  val r = Color.red(color)
+                                  val g = Color.green(color)
+                                  val b = Color.blue(color)
+                                  val luminance = (r * 299 + g * 587 + b * 114) / 1000
+                                  when {
+                                      r > 70 && r > g * 1.18f && r > b * 1.15f -> red++
+                                      luminance < 105 -> dark++
+                                      else -> other++
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  return if (valid == 90) ManualSample(valid, red, dark, other) else null
+              }
+
+              fun locate(bitmap: Bitmap): Board? {
+                  if (bitmap.width < 240 || bitmap.height < 300) return null
+                  val w = bitmap.width
+                  val h = bitmap.height
+                  val pixels = IntArray(w * h)
+                  bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+                  // Restrict search to the central play area; avoid status/navigation bars.
+                  val x0 = (w * 0.04f).toInt()
+                  val x1 = (w * 0.96f).toInt()
+                  val y0 = (h * 0.08f).toInt()
+                  val y1 = (h * 0.92f).toInt()
+
+                  val xProjection = IntArray(x1 - x0)
+                  val yProjection = IntArray(y1 - y0)
+                  val sampleStep = max(1, min(w, h) / 700)
+
+                  var y = y0
+                  while (y < y1) {
+                      var x = x0
+                      while (x < x1) {
+                          val c = pixels[y * w + x]
+                          val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
+                          val luminance = (r * 299 + g * 587 + b * 114) / 1000
+                          // Board grid strokes are generally dark and low-luminance.
+                          if (luminance < 105 && max(r, max(g, b)) - min(r, min(g, b)) < 95) {
+                              xProjection[x - x0]++
+                              yProjection[y - y0]++
+                          }
+                          x += sampleStep
+                      }
+                      y += sampleStep
+                  }
+
+                  val xPeaks = peaks(xProjection, x0, 0.17f * ((y1 - y0) / sampleStep))
+                  val yPeaks = peaks(yProjection, y0, 0.17f * ((x1 - x0) / sampleStep))
+                  val xs = bestUniformGroup(xPeaks, 9) ?: return null
+                  val ys = bestUniformGroup(yPeaks, 10) ?: return null
+
+                  val xSpacing = (xs.last() - xs.first()).toFloat() / 8f
+                  val ySpacing = (ys.last() - ys.first()).toFloat() / 9f
+                  if (xSpacing < 12f || ySpacing < 12f) return null
+                  val aspect = (xSpacing / ySpacing)
+                  if (aspect !in 0.72f..1.38f) return null
+
+                  val xError = uniformError(xs)
+                  val yError = uniformError(ys)
+                  val confidence = (1f - (xError + yError) * 1.8f).coerceIn(0f, 1f)
+                  if (confidence < 0.55f) return null
+
+                  return Board(xs.first(), ys.first(), xs.last(), ys.last(), xs, ys, confidence)
+              }
+
+              private fun peaks(values: IntArray, offset: Int, threshold: Float): List<Pair<Int, Int>> {
+                  if (values.isEmpty()) return emptyList()
+                  val smooth = IntArray(values.size)
+                  for (i in values.indices) {
+                      var sum = 0
+                      for (j in max(0, i - 2)..min(values.lastIndex, i + 2)) sum += values[j]
+                      smooth[i] = sum
+                  }
+                  val maxValue = smooth.maxOrNull() ?: return emptyList()
+                  val minPeak = max(4, (threshold * 5f).toInt())
+                  val result = mutableListOf<Pair<Int, Int>>()
+                  var i = 2
+                  while (i < smooth.size - 2) {
+                      if (smooth[i] >= minPeak && smooth[i] >= maxValue * 0.10f &&
+                          smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1]) {
+                          result.add((i + offset) to smooth[i])
+                          i += 3
+                      } else i++
+                  }
+                  return result
+              }
+
+              private fun bestUniformGroup(peaks: List<Pair<Int, Int>>, count: Int): List<Int>? {
+                  if (peaks.size < count) return null
+                  var best: List<Int>? = null
+                  var bestScore = Float.MAX_VALUE
+                  for (start in 0..peaks.size - count) {
+                      val group = peaks.subList(start, start + count).map { it.first }
+                      val spacing = (group.last() - group.first()).toFloat() / (count - 1)
+                      if (spacing <= 0f) continue
+                      var error = 0f
+                      for (i in group.indices) {
+                          val expected = group.first() + spacing * i
+                          error += abs(group[i] - expected) / spacing
+                      }
+                      error /= count
+                      if (error < bestScore) {
+                          bestScore = error
+                          best = group
+                      }
+                  }
+                  return if (bestScore <= 0.16f) best else null
+              }
+
+              private fun uniformError(lines: List<Int>): Float {
+                  val spacing = (lines.last() - lines.first()).toFloat() / (lines.size - 1)
+                  if (spacing <= 0f) return 1f
+                  var error = 0f
+                  for (i in lines.indices) {
+                      error += abs(lines[i] - (lines.first() + spacing * i)) / spacing
+                  }
+                  return error / lines.size
+              }
+          }
+          EOF_KT
+          cat > $D/ScreenCaptureService.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.SystemClock
+          import kotlin.math.max
+
+          /**
+           * 屏幕捕获 -> RGBA像素 -> Bitmap -> BoardVision -> BoardDetectionBus。
+           * 所有识别均在本机完成，不上传截图。
+           */
+          class ScreenCaptureService : Service() {
+              companion object {
+                  const val ACTION_START = "com.hxe.xiangqi.action.START_CAPTURE"
+                  const val ACTION_STOP = "com.hxe.xiangqi.action.STOP_CAPTURE"
+                  const val EXTRA_RESULT_CODE = "capture_result_code"
+                  const val EXTRA_RESULT_DATA = "capture_result_data"
+                  private const val CHANNEL_ID = "xiangqi_screen_capture"
+                  private const val NOTIFICATION_ID = 8
+                  private const val FRAME_INTERVAL_MS = 700L
+                  private const val MAX_ANALYSIS_DIMENSION = 960
+              }
+
+              private var projection: MediaProjection? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var imageReader: ImageReader? = null
+              private var workerThread: HandlerThread? = null
+              private var workerHandler: Handler? = null
+              private var projectionCallback: MediaProjection.Callback? = null
+              @Volatile private var releasing = false
+              private var lastAnalysisAt = 0L
+              private var captureWidth = 0
+              private var captureHeight = 0
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      releaseResources(stopProjection = true)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  // 一个 Service 实例只创建一次 MediaProjection，避免重复消费授权令牌。
+                  if (projection != null) return START_NOT_STICKY
+
+                  val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+                  @Suppress("DEPRECATION")
+                  val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                      intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                  } else {
+                      intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+                  }
+
+                  if (resultCode != Activity.RESULT_OK || resultData == null) {
+                      BoardDetectionBus.clear("没有取得屏幕捕获授权")
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  createNotificationChannel()
+                  startCaptureForeground("正在启动屏幕捕获…")
+
+                  try {
+                      val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      val activeProjection = manager.getMediaProjection(resultCode, resultData)
+                          ?: throw IllegalStateException("MediaProjection 创建失败")
+                      projection = activeProjection
+
+                      projectionCallback = object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              BoardDetectionBus.clear("屏幕捕获已停止")
+                              releaseResources(stopProjection = false)
+                              stopSelf()
+                          }
+                      }
+                      activeProjection.registerCallback(projectionCallback!!, Handler(mainLooper))
+
+                      val metrics = resources.displayMetrics
+                      captureWidth = metrics.widthPixels
+                      captureHeight = metrics.heightPixels
+                      val densityDpi = metrics.densityDpi
+
+                      workerThread = HandlerThread("XiangqiScreenCapture").also { it.start() }
+                      workerHandler = Handler(workerThread!!.looper)
+
+                      imageReader = ImageReader.newInstance(
+                          captureWidth,
+                          captureHeight,
+                          android.graphics.PixelFormat.RGBA_8888,
+                          2
+                      )
+
+                      imageReader!!.setOnImageAvailableListener({ reader ->
+                          var image: Image? = null
+                          try {
+                              image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                              val now = SystemClock.elapsedRealtime()
+                              if (now - lastAnalysisAt < FRAME_INTERVAL_MS) {
+                                  return@setOnImageAvailableListener
+                              }
+                              lastAnalysisAt = now
+
+                              val fullBitmap = imageToBitmap(image)
+                              try {
+                                  val ratio = minOf(
+                                      1f,
+                                      MAX_ANALYSIS_DIMENSION.toFloat() /
+                                          max(fullBitmap.width, fullBitmap.height).toFloat()
+                                  )
+                                  val analysisBitmap = if (ratio < 1f) {
+                                      Bitmap.createScaledBitmap(
+                                          fullBitmap,
+                                          max(1, (fullBitmap.width * ratio).toInt()),
+                                          max(1, (fullBitmap.height * ratio).toInt()),
+                                          true
+                                      )
+                                  } else {
+                                      fullBitmap
+                                  }
+
+                                  try {
+                                      val encodedCorners = getSharedPreferences("xiangqi", MODE_PRIVATE)
+                                          .getString("manual_board_corners", null)
+                                      val manualCorners = encodedCorners?.split(";")?.mapNotNull { item ->
+                                          val xy = item.split(",")
+                                          if (xy.size != 2) null else {
+                                              val x = xy[0].toFloatOrNull()
+                                              val y = xy[1].toFloatOrNull()
+                                              if (x == null || y == null) null else android.graphics.PointF(
+                                                  x * analysisBitmap.width / fullBitmap.width.toFloat(),
+                                                  y * analysisBitmap.height / fullBitmap.height.toFloat()
+                                              )
+                                          }
+                                      }?.takeIf { it.size == 4 }
+                                      val manualSample = manualCorners?.let { BoardVision.sampleManual(analysisBitmap, it) }
+                                      val detected = BoardVision.locate(analysisBitmap)
+                                      val scaledBoard = if (detected == null) null else {
+                                          val sx = fullBitmap.width.toFloat() / analysisBitmap.width.toFloat()
+                                          val sy = fullBitmap.height.toFloat() / analysisBitmap.height.toFloat()
+                                          BoardVision.Board(
+                                              left = (detected.left * sx).toInt(),
+                                              top = (detected.top * sy).toInt(),
+                                              right = (detected.right * sx).toInt(),
+                                              bottom = (detected.bottom * sy).toInt(),
+                                              xLines = detected.xLines.map { (it * sx).toInt() },
+                                              yLines = detected.yLines.map { (it * sy).toInt() },
+                                              confidence = detected.confidence
+                                          )
+                                      }
+                                      val message = if (scaledBoard != null) {
+                                          "已定位棋盘  置信度 ${(scaledBoard.confidence * 100).toInt()}%"
+                                      } else {
+                                          "正在捕获屏幕 · 暂未找到棋盘"
+                                      }
+                                      BoardDetectionBus.publish(
+                                          BoardDetectionBus.Snapshot(
+                                              board = scaledBoard,
+                                              sourceWidth = fullBitmap.width,
+                                              sourceHeight = fullBitmap.height,
+                                              message = if (manualSample != null) {
+                                                  "$message · 手动采样${manualSample.intersections}/90点，红色特征像素${manualSample.redLikePixels}，暗色像素${manualSample.darkPixels}"
+                                              } else if (manualCorners != null) {
+                                                  "$message · 手动校准坐标超出图像范围"
+                                              } else {
+                                                  "$message · 尚未设置手动校准"
+                                              },
+                                              capturedAtMs = now,
+                                              manualSample = manualSample
+                                          )
+                                      )
+                                      updateNotification(message)
+                                  } finally {
+                                      if (analysisBitmap !== fullBitmap) analysisBitmap.recycle()
+                                  }
+                              } finally {
+                                  fullBitmap.recycle()
+                              }
+                          } catch (e: Exception) {
+                              BoardDetectionBus.publish(
+                                  BoardDetectionBus.Snapshot(
+                                      null, captureWidth, captureHeight,
+                                      "图像识别异常：${e.javaClass.simpleName}",
+                                      SystemClock.elapsedRealtime()
+                                  )
+                              )
+                          } finally {
+                              image?.close()
+                          }
+                      }, workerHandler)
+
+                      virtualDisplay = activeProjection.createVirtualDisplay(
+                          "XiangqiScreenCapture",
+                          captureWidth,
+                          captureHeight,
+                          densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          imageReader!!.surface,
+                          null,
+                          workerHandler
+                      ) ?: throw IllegalStateException("VirtualDisplay 创建失败")
+
+                      BoardDetectionBus.clear("屏幕捕获已启动，正在寻找棋盘…")
+                  } catch (e: Exception) {
+                      BoardDetectionBus.clear("屏幕捕获启动失败：${e.javaClass.simpleName}")
+                      updateNotification("屏幕捕获启动失败：${e.javaClass.simpleName}")
+                      releaseResources(stopProjection = true)
+                      stopSelf()
+                  }
+
+                  return START_NOT_STICKY
+              }
+
+              /**
+               * ImageReader RGBA_8888 的每行可能有 padding。
+               * 必须使用 rowStride / pixelStride，不能把 buffer 直接当紧密排列的ARGB数组。
+               */
+              private fun imageToBitmap(image: Image): Bitmap {
+                  val plane = image.planes[0]
+                  val buffer = plane.buffer
+                  val pixelStride = plane.pixelStride
+                  val rowStride = plane.rowStride
+                  val width = image.width
+                  val height = image.height
+                  val pixels = IntArray(width * height)
+
+                  for (y in 0 until height) {
+                      val rowStart = y * rowStride
+                      for (x in 0 until width) {
+                          val offset = rowStart + x * pixelStride
+                          val r = buffer.get(offset).toInt() and 0xff
+                          val g = buffer.get(offset + 1).toInt() and 0xff
+                          val b = buffer.get(offset + 2).toInt() and 0xff
+                          val a = if (pixelStride >= 4) buffer.get(offset + 3).toInt() and 0xff else 0xff
+                          pixels[y * width + x] = Color.argb(a, r, g, b)
+                      }
+                  }
+
+                  return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val manager = getSystemService(NotificationManager::class.java)
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "象棋助手屏幕捕获",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      channel.description = "显示本地屏幕捕获运行状态"
+                      manager.createNotificationChannel(channel)
+                  }
+              }
+
+              private fun buildNotification(message: String): Notification {
+                  return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, CHANNEL_ID)
+                          .setContentTitle("象棋 AI 助手")
+                          .setContentText(message)
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setOngoing(true)
+                          .build()
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                          .setContentTitle("象棋 AI 助手")
+                          .setContentText(message)
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setOngoing(true)
+                          .build()
+                  }
+              }
+
+              private fun startCaptureForeground(message: String) {
+                  val notification = buildNotification(message)
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(
+                          NOTIFICATION_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      )
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification)
+                  }
+              }
+
+              private fun updateNotification(message: String) {
+                  getSystemService(NotificationManager::class.java)
+                      .notify(NOTIFICATION_ID, buildNotification(message))
+              }
+
+              private fun releaseResources(stopProjection: Boolean) {
+                  if (releasing) return
+                  releasing = true
+
+                  try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
+                  try { virtualDisplay?.release() } catch (_: Exception) {}
+                  virtualDisplay = null
+                  try { imageReader?.close() } catch (_: Exception) {}
+                  imageReader = null
+
+                  val oldProjection = projection
+                  projection = null
+                  if (oldProjection != null) {
+                      projectionCallback?.let {
+                          try { oldProjection.unregisterCallback(it) } catch (_: Exception) {}
+                      }
+                      projectionCallback = null
+                      if (stopProjection) {
+                          try { oldProjection.stop() } catch (_: Exception) {}
+                      }
+                  }
+
+                  try { workerThread?.quitSafely() } catch (_: Exception) {}
+                  workerThread = null
+                  workerHandler = null
+              }
+
+              override fun onDestroy() {
+                  BoardDetectionBus.clear("屏幕捕获服务已关闭")
+                  releaseResources(stopProjection = true)
+                  if (Build.VERSION.SDK_INT >= 24) {
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      stopForeground(true)
+                  }
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF_KT
+          cat > $D/BoardDetectionBus.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.os.Handler
+          import android.os.Looper
+
+          /**
+           * 同一 Android 进程内传递屏幕识别结果。
+           * 不传递 Bitmap，避免大图跨线程/跨服务持有。
+           */
+          object BoardDetectionBus {
+              data class Snapshot(
+                  val board: BoardVision.Board?,
+                  val sourceWidth: Int,
+                  val sourceHeight: Int,
+                  val message: String,
+                  val capturedAtMs: Long,
+                  val manualSample: BoardVision.ManualSample? = null
+              )
+
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              @Volatile
+              var latest: Snapshot? = null
+                  private set
+
+              @Volatile
+              var listener: ((Snapshot) -> Unit)? = null
+
+              fun publish(snapshot: Snapshot) {
+                  latest = snapshot
+                  mainHandler.post {
+                      listener?.invoke(snapshot)
+                  }
+              }
+
+              fun clear(message: String = "等待屏幕捕获") {
+                  publish(
+                      Snapshot(
+                          board = null,
+                          sourceWidth = 0,
+                          sourceHeight = 0,
+                          message = message,
+                          capturedAtMs = android.os.SystemClock.elapsedRealtime()
+                      )
+                  )
+              }
+          }
+          EOF_KT
+          cat > $D/BoardOverlayView.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.PointF
+          import android.graphics.RectF
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.max
+
+          /**
+           * 透明全屏覆盖层：
+           * - 正常模式：绘制自动识别到的棋盘网格，触摸穿透由 WindowManager flags 控制。
+           * - 手动校准：按左上、右上、右下、左下顺序点四个外围交叉点。
+           * - 预览模式：绘制透视四边形内的9列×10行网格，确认或重新定位。
+           */
+          class BoardOverlayView(context: Context) : View(context) {
+              private enum class CalibrationState { OFF, PICKING, REVIEW }
+
+              @Volatile
+              private var snapshot: BoardDetectionBus.Snapshot? = null
+
+              private var calibrationState = CalibrationState.OFF
+              private val pickedCorners = ArrayList<PointF>(4)
+              private var savedCorners: List<PointF>? = null
+
+              /** 用户确认后回调；点位坐标是此全屏 View 的本地像素坐标。 */
+              var onCalibrationConfirmed: ((List<PointF>) -> Unit)? = null
+              var onCalibrationCancelled: (() -> Unit)? = null
+
+              private val density = resources.displayMetrics.density
+              private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.rgb(40, 220, 105)
+                  style = Paint.Style.STROKE
+                  strokeWidth = 2.2f * density
+              }
+              private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.rgb(40, 220, 105)
+                  style = Paint.Style.FILL
+              }
+              private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  textSize = 14f * resources.displayMetrics.scaledDensity
+                  style = Paint.Style.FILL
+                  setShadowLayer(4f, 1f, 1f, Color.BLACK)
+              }
+              private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(225, 20, 29, 45)
+                  style = Paint.Style.FILL
+              }
+              private val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.rgb(255, 190, 45)
+                  style = Paint.Style.FILL
+              }
+              private val buttonTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  textSize = 15f * resources.displayMetrics.scaledDensity
+                  textAlign = Paint.Align.CENTER
+              }
+
+              fun updateSnapshot(value: BoardDetectionBus.Snapshot) {
+                  snapshot = value
+                  postInvalidate()
+              }
+
+              fun startManualCalibration() {
+                  pickedCorners.clear()
+                  calibrationState = CalibrationState.PICKING
+                  invalidate()
+              }
+
+              fun cancelManualCalibration() {
+                  calibrationState = CalibrationState.OFF
+                  pickedCorners.clear()
+                  onCalibrationCancelled?.invoke()
+                  invalidate()
+              }
+
+              fun setSavedCorners(points: List<PointF>?) {
+                  savedCorners = points?.takeIf { it.size == 4 }?.map { PointF(it.x, it.y) }
+                  invalidate()
+              }
+
+              fun clearSavedCorners() {
+                  savedCorners = null
+                  invalidate()
+              }
+
+              fun isCalibrating(): Boolean = calibrationState != CalibrationState.OFF
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+
+                  // 校准结束后隐藏覆盖网格；savedCorners 和 snapshot 仍保留供识别逻辑使用。
+                  if (calibrationState == CalibrationState.OFF) return
+                  when (calibrationState) {
+                      CalibrationState.PICKING -> {
+                          drawInstruction(canvas, "手动定位：依次点击左上、右上、右下、左下四个外围交叉点")
+                          drawPickedPoints(canvas)
+                          return
+                      }
+                      CalibrationState.REVIEW -> {
+                          drawManualGrid(canvas, pickedCorners)
+                          drawPickedPoints(canvas)
+                          drawReviewControls(canvas)
+                          return
+                      }
+                      CalibrationState.OFF -> Unit
+                  }
+
+                  val manual = savedCorners
+                  if (manual != null && manual.size == 4) {
+                      drawManualGrid(canvas, manual)
+                      canvas.drawText(
+                          "已使用手动校准网格 · 点击悬浮窗可重新定位",
+                          12f * density, 30f * density, textPaint
+                      )
+                      return
+                  }
+
+                  val state = snapshot ?: return
+                  val board = state.board
+                  canvas.drawText(
+                      state.message,
+                      12f * density,
+                      30f * density,
+                      textPaint
+                  )
+                  if (board == null || state.sourceWidth <= 0 || state.sourceHeight <= 0) return
+
+                  val scaleX = width.toFloat() / state.sourceWidth.toFloat()
+                  val scaleY = height.toFloat() / state.sourceHeight.toFloat()
+                  val left = board.left * scaleX
+                  val right = board.right * scaleX
+                  val top = board.top * scaleY
+                  val bottom = board.bottom * scaleY
+
+                  canvas.drawRect(left, top, right, bottom, linePaint)
+                  board.xLines.forEach { x ->
+                      val px = x * scaleX
+                      canvas.drawLine(px, top, px, bottom, linePaint)
+                  }
+                  board.yLines.forEach { y ->
+                      val py = y * scaleY
+                      canvas.drawLine(left, py, right, py, linePaint)
+                  }
+                  val radius = max(2.5f, 3.2f * density)
+                  for (y in board.yLines) for (x in board.xLines) {
+                      canvas.drawCircle(x * scaleX, y * scaleY, radius, pointPaint)
+                  }
+              }
+
+              private fun drawInstruction(canvas: Canvas, message: String) {
+                  val left = 8f * density
+                  val top = 8f * density
+                  val right = width - 8f * density
+                  val bottom = 62f * density
+                  canvas.drawRoundRect(RectF(left, top, right, bottom), 9f * density, 9f * density, panelPaint)
+                  canvas.drawText(message, left + 10f * density, top + 34f * density, textPaint)
+              }
+
+              private fun drawPickedPoints(canvas: Canvas) {
+                  pickedCorners.forEachIndexed { index, p ->
+                      canvas.drawCircle(p.x, p.y, 11f * density, cornerPaint)
+                      canvas.drawCircle(p.x, p.y, 15f * density, linePaint)
+                      canvas.drawText("${index + 1}", p.x + 17f * density, p.y - 12f * density, textPaint)
+                  }
+              }
+
+              private fun interpolate(a: PointF, b: PointF, t: Float): PointF =
+                  PointF(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+
+              private fun bilinear(corners: List<PointF>, u: Float, v: Float): PointF {
+                  val top = interpolate(corners[0], corners[1], u)
+                  val bottom = interpolate(corners[3], corners[2], u)
+                  return interpolate(top, bottom, v)
+              }
+
+              private fun drawManualGrid(canvas: Canvas, corners: List<PointF>) {
+                  if (corners.size != 4) return
+                  val path = Path()
+                  path.moveTo(corners[0].x, corners[0].y)
+                  path.lineTo(corners[1].x, corners[1].y)
+                  path.lineTo(corners[2].x, corners[2].y)
+                  path.lineTo(corners[3].x, corners[3].y)
+                  path.close()
+                  canvas.drawPath(path, linePaint)
+
+                  // 9列：u=0..1；10行：v=0..1。双线性插值可适应轻微透视。
+                  for (column in 0..8) {
+                      val u = column / 8f
+                      val top = bilinear(corners, u, 0f)
+                      val bottom = bilinear(corners, u, 1f)
+                      canvas.drawLine(top.x, top.y, bottom.x, bottom.y, linePaint)
+                  }
+                  for (row in 0..9) {
+                      val v = row / 9f
+                      val left = bilinear(corners, 0f, v)
+                      val right = bilinear(corners, 1f, v)
+                      canvas.drawLine(left.x, left.y, right.x, right.y, linePaint)
+                  }
+                  for (row in 0..9) {
+                      for (column in 0..8) {
+                          val p = bilinear(corners, column / 8f, row / 9f)
+                          canvas.drawCircle(p.x, p.y, 3.1f * density, pointPaint)
+                      }
+                  }
+              }
+
+              private fun drawReviewControls(canvas: Canvas) {
+                  val buttonHeight = 54f * density
+                  val margin = 12f * density
+                  val gap = 12f * density
+                  val top = height - buttonHeight - 24f * density
+                  val half = (width - margin * 2f - gap) / 2f
+                  val retry = RectF(margin, top, margin + half, top + buttonHeight)
+                  val confirm = RectF(margin + half + gap, top, width - margin, top + buttonHeight)
+                  canvas.drawRoundRect(retry, 10f * density, 10f * density, panelPaint)
+                  canvas.drawRoundRect(confirm, 10f * density, 10f * density, panelPaint)
+                  val baseline = top + buttonHeight / 2f -
+                      (buttonTextPaint.ascent() + buttonTextPaint.descent()) / 2f
+                  canvas.drawText("重新定位", retry.centerX(), baseline, buttonTextPaint)
+                  canvas.drawText("确认并保存", confirm.centerX(), baseline, buttonTextPaint)
+                  canvas.drawText(
+                      "检查绿色网格是否准确落在棋盘线交叉点上",
+                      width / 2f, top - 14f * density, textPaint.apply { textAlign = Paint.Align.CENTER }
+                  )
+                  textPaint.textAlign = Paint.Align.LEFT
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  if (calibrationState == CalibrationState.OFF) return false
+                  if (event.action != MotionEvent.ACTION_UP) return true
+
+                  when (calibrationState) {
+                      CalibrationState.PICKING -> {
+                          if (pickedCorners.size < 4) {
+                              pickedCorners.add(PointF(event.x, event.y))
+                              if (pickedCorners.size == 4) {
+                                  if (isValidQuadrilateral(pickedCorners)) {
+                                      calibrationState = CalibrationState.REVIEW
+                                  } else {
+                                      pickedCorners.clear()
+                                  }
+                              }
+                              invalidate()
+                          }
+                      }
+                      CalibrationState.REVIEW -> {
+                          val buttonHeight = 54f * density
+                          val top = height - buttonHeight - 24f * density
+                          if (event.y >= top - 8f * density) {
+                              if (event.x < width / 2f) {
+                                  pickedCorners.clear()
+                                  calibrationState = CalibrationState.PICKING
+                              } else {
+                                  val result = pickedCorners.map { PointF(it.x, it.y) }
+                                  savedCorners = result
+                                  calibrationState = CalibrationState.OFF
+                                  onCalibrationConfirmed?.invoke(result)
+                              }
+                              invalidate()
+                          }
+                      }
+                      CalibrationState.OFF -> Unit
+                  }
+                  return true
+              }
+
+              private fun isValidQuadrilateral(p: List<PointF>): Boolean {
+                  if (p.size != 4) return false
+                  val minWidth = width * 0.25f
+                  val minHeight = height * 0.20f
+                  val topWidth = kotlin.math.hypot((p[1].x - p[0].x).toDouble(), (p[1].y - p[0].y).toDouble()).toFloat()
+                  val bottomWidth = kotlin.math.hypot((p[2].x - p[3].x).toDouble(), (p[2].y - p[3].y).toDouble()).toFloat()
+                  val leftHeight = kotlin.math.hypot((p[3].x - p[0].x).toDouble(), (p[3].y - p[0].y).toDouble()).toFloat()
+                  val rightHeight = kotlin.math.hypot((p[2].x - p[1].x).toDouble(), (p[2].y - p[1].y).toDouble()).toFloat()
+                  if (minOf(topWidth, bottomWidth) < minWidth || minOf(leftHeight, rightHeight) < minHeight) return false
+                  // 顺序必须是顺时针/逆时针四角，防止点位交叉。
+                  fun cross(a: PointF, b: PointF, c: PointF): Float =
+                      (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+                  val signs = listOf(
+                      cross(p[0], p[1], p[2]),
+                      cross(p[1], p[2], p[3]),
+                      cross(p[2], p[3], p[0]),
+                      cross(p[3], p[0], p[1])
+                  )
+                  return signs.all { it > 0f } || signs.all { it < 0f }
+              }
+          }
+          EOF_KT
           P=$D/Pikafish.kt
           sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' $P
           sed -i '/engine\/pikafish")/d' $P
           sed -i 's|\.directory(bin\.parentFile)|.directory(File(context.filesDir, "engine"))|' $P
           sed -i "s|androidResources { noCompress += \['nnue'\] }|androidResources { noCompress += ['nnue'] }\n    packaging { jniLibs { useLegacyPackaging = true } }|" app/build.gradle
           sed -i 's|<application |<application android:extractNativeLibs="true" |' app/src/main/AndroidManifest.xml
+          sed -i 's|<application |<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />\n    <application |' app/src/main/AndroidManifest.xml
+          sed -i 's|</application>|    <service android:name=".ScreenCaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" />\n</application>|' app/src/main/AndroidManifest.xml
           cat > $D/XqLogic.kt <<'EOF_KT'
           package com.hxe.xiangqi
 
@@ -431,10 +1327,12 @@ jobs:
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.provider.Settings
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
           import android.view.ViewGroup
+          import android.view.ViewGroup.LayoutParams
           import android.view.WindowManager
           import android.widget.LinearLayout
           import android.widget.TextView
@@ -447,10 +1345,14 @@ jobs:
               private lateinit var engine: Pikafish
               private lateinit var board: BoardView
               private lateinit var info: TextView
+              private lateinit var captureInfo: TextView
               private lateinit var params: WindowManager.LayoutParams
               private lateinit var box: LinearLayout
               private lateinit var full: LinearLayout
               private lateinit var mini: TextView
+              private var boardOverlay: BoardOverlayView? = null
+              private var boardOverlayParams: WindowManager.LayoutParams? = null
+              private var overlayBaseFlags = 0
               private val ui = Handler(Looper.getMainLooper())
               private val pool = Executors.newSingleThreadExecutor()
               private val history = ArrayList<String>()
@@ -493,6 +1395,62 @@ jobs:
 
                   engine = Pikafish(applicationContext)
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  if (Settings.canDrawOverlays(this)) {
+                      try {
+                          val overlayType = if (Build.VERSION.SDK_INT >= 26) {
+                              WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          } else {
+                              @Suppress("DEPRECATION")
+                              WindowManager.LayoutParams.TYPE_PHONE
+                          }
+                          val overlayFlags =
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+                          val overlay = BoardOverlayView(this)
+                          val overlayLp = WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              overlayType,
+                              overlayFlags,
+                              PixelFormat.TRANSLUCENT
+                          ).apply {
+                              gravity = Gravity.TOP or Gravity.START
+                          }
+
+                          // 必须先添加透明网格层，再添加可交互的助手面板，
+                          // 这样助手面板会显示在网格层上方。
+                          wm?.addView(overlay, overlayLp)
+                          boardOverlay = overlay
+                          boardOverlayParams = overlayLp
+                          val saved = prefs.getString("manual_board_corners", null)
+                          saved?.let { encoded ->
+                              val points = encoded.split(";").mapNotNull { item ->
+                                  val xy = item.split(",")
+                                  if (xy.size != 2) null else {
+                                      val x = xy[0].toFloatOrNull()
+                                      val y = xy[1].toFloatOrNull()
+                                      if (x == null || y == null) null else android.graphics.PointF(x, y)
+                                  }
+                              }
+                              if (points.size == 4) overlay.setSavedCorners(points)
+                          }
+                          overlay.onCalibrationConfirmed = { points ->
+                              val encoded = points.joinToString(";") { "${it.x},${it.y}" }
+                              prefs.edit().putString("manual_board_corners", encoded).apply()
+                              setOverlayTouchEnabled(false)
+                              info.text = "手动棋盘定位已保存。"
+                          }
+                          overlay.onCalibrationCancelled = {
+                              setOverlayTouchEnabled(false)
+                          }
+                      } catch (_: Exception) {
+                          boardOverlay = null
+                          boardOverlayParams = null
+                      }
+                  }
                   curFen = prefs.getString("fen", Position.START) ?: Position.START
 
                   box = LinearLayout(this)
@@ -522,6 +1480,13 @@ jobs:
                   info.text = "点棋子再点落点即可走棋；走完自动给出推荐。"
                   full.addView(info)
 
+                  captureInfo = TextView(this)
+                  captureInfo.setTextColor(Color.rgb(186, 220, 255))
+                  captureInfo.textSize = 10f
+                  captureInfo.setPadding(dp(2), dp(2), dp(2), dp(4))
+                  captureInfo.text = "采样状态：等待屏幕捕获"
+                  full.addView(captureInfo)
+
                   val body = LinearLayout(this)
                   body.orientation = LinearLayout.VERTICAL
                   board = BoardView(this)
@@ -544,6 +1509,12 @@ jobs:
                       startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                   })
                   body.addView(row)
+                  val calibrationRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                  }
+                  calibrationRow.addView(chip("手动定位棋盘", 1f) { beginManualBoardCalibration() })
+                  calibrationRow.addView(chip("清除定位", 1f) { clearManualBoardCalibration() })
+                  body.addView(calibrationRow)
                   full.addView(body)
                   box.addView(full)
 
@@ -597,10 +1568,50 @@ jobs:
                       }
                   }
                   wm?.addView(box, params)
+                  BoardDetectionBus.listener = { snapshot ->
+                      boardOverlay?.updateSnapshot(snapshot)
+                      ui.post { if (root != null) captureInfo.text = snapshot.message }
+                  }
+                  BoardDetectionBus.latest?.let { snapshot ->
+                      boardOverlay?.updateSnapshot(snapshot)
+                      captureInfo.text = snapshot.message
+                  }
                   analyse()
               }
 
               private fun boardWidth(): Int = (resources.displayMetrics.widthPixels * sizes[sizeIdx]).toInt()
+
+              private fun setOverlayTouchEnabled(enabled: Boolean) {
+                  val view = boardOverlay ?: return
+                  val lp = boardOverlayParams ?: return
+                  val notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  lp.flags = if (enabled) {
+                      lp.flags and notTouchable.inv()
+                  } else {
+                      lp.flags or notTouchable
+                  }
+                  try {
+                      wm?.updateViewLayout(view, lp)
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun beginManualBoardCalibration() {
+                  val overlay = boardOverlay
+                  if (overlay == null) {
+                      info.text = "悬浮窗覆盖层未创建，请检查悬浮窗权限。"
+                      return
+                  }
+                  overlay.startManualCalibration()
+                  setOverlayTouchEnabled(true)
+                  info.text = "请依次点击棋盘左上、右上、右下、左下四个最外围交叉点。"
+              }
+
+              private fun clearManualBoardCalibration() {
+                  prefs.edit().remove("manual_board_corners").apply()
+                  boardOverlay?.clearSavedCorners()
+                  info.text = "已清除手动棋盘定位。"
+              }
 
               private fun cycleSize() {
                   sizeIdx = (sizeIdx + 1) % sizes.size
@@ -677,6 +1688,13 @@ jobs:
 
               override fun onDestroy() {
                   gen++
+                  BoardDetectionBus.listener = null
+                  try {
+                      boardOverlay?.let { view -> wm?.removeView(view) }
+                  } catch (_: Exception) {
+                  }
+                  boardOverlay = null
+                  boardOverlayParams = null
                   pool.shutdownNow()
                   try { root?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   root = null
@@ -695,6 +1713,7 @@ jobs:
           import android.content.Intent
           import android.graphics.Color
           import android.net.Uri
+          import android.media.projection.MediaProjectionManager
           import android.os.Bundle
           import android.provider.Settings
           import android.view.Gravity
@@ -702,6 +1721,7 @@ jobs:
           import android.view.ViewGroup
           import android.widget.*
 
+          private const val SCREEN_CAPTURE_REQUEST = 9041
           private const val DEFAULT_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
 
           class MainActivity : Activity() {
@@ -713,6 +1733,7 @@ jobs:
               private lateinit var fen: EditText
               private lateinit var status: TextView
               private lateinit var result: TextView
+              private lateinit var captureStatus: TextView
               private lateinit var adaptive: CheckBox
               private lateinit var engine: Pikafish
               private lateinit var board: BoardView
@@ -782,7 +1803,55 @@ jobs:
                   val overlay = button("开启悬浮窗", Color.rgb(15,118,110)); root.addView(overlay)
                   overlay.setOnClickListener { startOverlay() }
                   status = text("状态：等待操作", 12, Color.GRAY); root.addView(status)
-                  root.addView(text("说明：在棋盘上点棋子再点落点即可走棋，对手走了什么就在棋盘上走一步，推荐走法会用绿色箭头标出。暂不支持自动识别屏幕棋盘。", 12, Color.GRAY))
+
+                  root.addView(section("屏幕捕获（本地处理）"))
+                  val captureRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val startCapture = button("开始屏幕捕获", Color.rgb(37,99,235))
+                  val stopCapture = button("停止捕获", Color.rgb(71,85,105))
+                  captureRow.addView(startCapture, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  captureRow.addView(stopCapture, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(captureRow)
+                  captureStatus = text("捕获状态：尚未启动", 12, Color.GRAY)
+                  root.addView(captureStatus)
+                  startCapture.setOnClickListener { requestScreenCapture() }
+                  stopCapture.setOnClickListener { stopScreenCapture() }
+
+                  root.addView(text("说明：在棋盘上点棋子再点落点即可走棋，对手走了什么就在棋盘上走一步，推荐走法会用绿色箭头标出。", 12, Color.GRAY))
+              }
+
+              private fun requestScreenCapture() {
+                  val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  captureStatus.text = "捕获状态：等待系统授权"
+                  startActivityForResult(manager.createScreenCaptureIntent(), SCREEN_CAPTURE_REQUEST)
+              }
+
+              @Deprecated("使用系统屏幕捕获授权回调")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != SCREEN_CAPTURE_REQUEST) return
+                  if (resultCode != RESULT_OK || data == null) {
+                      captureStatus.text = "捕获状态：未获得屏幕捕获授权"
+                      return
+                  }
+                  val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                      action = ScreenCaptureService.ACTION_START
+                      putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                      putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+                  }
+                  if (android.os.Build.VERSION.SDK_INT >= 26) {
+                      startForegroundService(serviceIntent)
+                  } else {
+                      startService(serviceIntent)
+                  }
+                  captureStatus.text = "捕获状态：正在启动，等待第一帧"
+              }
+
+              private fun stopScreenCapture() {
+                  val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                      action = ScreenCaptureService.ACTION_STOP
+                  }
+                  startService(stopIntent)
+                  captureStatus.text = "捕获状态：已发送停止指令"
               }
 
               private fun runAnalysis() {
