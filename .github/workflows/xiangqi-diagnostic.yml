@@ -42,46 +42,29 @@ jobs:
               if n != 1:
                   raise SystemExit(f"FloatingService patch failed: {label}; matches={n}")
 
-          # Match declarations independent of indentation or CRLF details.
           sub_once(
-              r"^([ \\t]*)private lateinit var info: TextView[ \\t]*$",
-              r"\\1private lateinit var info: TextView\n\\1private lateinit var captureInfo: TextView",
+              r"^([ \t]*)private lateinit var info: TextView[ \t]*$",
+              lambda m: m.group(1) + "private lateinit var info: TextView\n" + m.group(1) + "private lateinit var captureInfo: TextView",
               "info field declaration"
           )
-
           sub_once(
-              r"^([ \\t]*)full\\.addView\\(info\\)[ \\t]*$",
-              r'''\\1full.addView(info)
-          \\1captureInfo = TextView(this).apply {
-          \\1    setTextColor(Color.rgb(186, 220, 255))
-          \\1    textSize = 10f
-          \\1    setPadding(dp(2), dp(2), dp(2), dp(4))
-          \\1    text = "采样状态：等待屏幕捕获"
-          \\1}
-          \\1full.addView(captureInfo)''',
+              r"^([ \t]*)full\.addView\(info\)[ \t]*$",
+              lambda m: m.group(1) + "full.addView(info)\n" + m.group(1) + "captureInfo = TextView(this).apply {\n" + m.group(1) + "    setTextColor(Color.rgb(186, 220, 255))\n" + m.group(1) + "    textSize = 10f\n" + m.group(1) + "    setPadding(dp(2), dp(2), dp(2), dp(4))\n" + m.group(1) + "    text = \"采样状态：等待屏幕捕获\"\n" + m.group(1) + "}\n" + m.group(1) + "full.addView(captureInfo)",
               "capture status view insertion"
           )
-
           sub_once(
-              r"^([ \\t]*)BoardDetectionBus\\.listener = \\{ snapshot ->\\s*\\n\\s*boardOverlay\\?\\.updateSnapshot\\(snapshot\\)\\s*\\n\\s*\\}",
-              r'''\\1BoardDetectionBus.listener = { snapshot ->
-          \\1    boardOverlay?.updateSnapshot(snapshot)
-          \\1    ui.post { if (root != null) captureInfo.text = snapshot.message }
-          \\1}''',
+              r"^([ \t]*)BoardDetectionBus\.listener = \{ snapshot ->\s*\n\s*boardOverlay\?\.updateSnapshot\(snapshot\)\s*\n\s*\}",
+              lambda m: m.group(1) + "BoardDetectionBus.listener = { snapshot ->\n" + m.group(1) + "    boardOverlay?.updateSnapshot(snapshot)\n" + m.group(1) + "    ui.post { if (root != null) captureInfo.text = snapshot.message }\n" + m.group(1) + "}",
               "live snapshot listener"
           )
-
           sub_once(
-              r"^([ \\t]*)BoardDetectionBus\\.latest\\?\\.let \\{ snapshot ->\\s*\\n\\s*boardOverlay\\?\\.updateSnapshot\\(snapshot\\)\\s*\\n\\s*\\}",
-              r'''\\1BoardDetectionBus.latest?.let { snapshot ->
-          \\1    boardOverlay?.updateSnapshot(snapshot)
-          \\1    captureInfo.text = snapshot.message
-          \\1}''',
+              r"^([ \t]*)BoardDetectionBus\.latest\?\.let \{ snapshot ->\s*\n\s*boardOverlay\?\.updateSnapshot\(snapshot\)\s*\n\s*\}",
+              lambda m: m.group(1) + "BoardDetectionBus.latest?.let { snapshot ->\n" + m.group(1) + "    boardOverlay?.updateSnapshot(snapshot)\n" + m.group(1) + "    captureInfo.text = snapshot.message\n" + m.group(1) + "}",
               "latest snapshot display"
           )
-
           p.write_text(s)
-          PY          sed -i '/engine\/pikafish")/d' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
+          PY
+          sed -i '/engine\/pikafish")/d' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i 's|\.directory(bin\.parentFile)|.directory(File(context.filesDir, "engine"))|' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i "s|androidResources { noCompress += \['nnue'\] }|androidResources { noCompress += ['nnue'] }\n    packaging { jniLibs { useLegacyPackaging = true } }|" app/build.gradle
