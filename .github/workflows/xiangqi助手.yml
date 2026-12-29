@@ -53,6 +53,75 @@ jobs:
                   val confidence: Float
               )
 
+              data class ManualSample(
+                  val intersections: Int,
+                  val redLikePixels: Int,
+                  val darkPixels: Int,
+                  val otherPixels: Int
+              )
+
+              /**
+               * 根据手动校准的四角坐标，对90个棋盘交叉点做局部像素统计。
+               * 仅用于本地诊断，不推断棋子身份，也不改变当前FEN。
+               */
+              fun sampleManual(bitmap: Bitmap, corners: List<android.graphics.PointF>): ManualSample? {
+                  if (corners.size != 4 || bitmap.width < 100 || bitmap.height < 100) return null
+
+                  fun interpolate(a: android.graphics.PointF, b: android.graphics.PointF, t: Float) =
+                      android.graphics.PointF(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+
+                  fun point(u: Float, v: Float): android.graphics.PointF {
+                      val top = interpolate(corners[0], corners[1], u)
+                      val bottom = interpolate(corners[3], corners[2], u)
+                      return interpolate(top, bottom, v)
+                  }
+
+                  val pixels = IntArray(bitmap.width * bitmap.height)
+                  bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                  val spacingX = kotlin.math.hypot(
+                      (corners[1].x - corners[0].x).toDouble(),
+                      (corners[1].y - corners[0].y).toDouble()
+                  ).toFloat() / 8f
+                  val spacingY = kotlin.math.hypot(
+                      (corners[3].x - corners[0].x).toDouble(),
+                      (corners[3].y - corners[0].y).toDouble()
+                  ).toFloat() / 9f
+                  val radius = (min(spacingX, spacingY) * 0.075f).toInt().coerceIn(2, 7)
+
+                  var red = 0
+                  var dark = 0
+                  var other = 0
+                  var valid = 0
+                  for (row in 0..9) {
+                      for (col in 0..8) {
+                          val p = point(col / 8f, row / 9f)
+                          val cx = p.x.toInt()
+                          val cy = p.y.toInt()
+                          if (cx !in 0 until bitmap.width || cy !in 0 until bitmap.height) continue
+                          valid++
+                          for (dy in -radius..radius) {
+                              for (dx in -radius..radius) {
+                                  if (dx * dx + dy * dy > radius * radius) continue
+                                  val x = cx + dx
+                                  val y = cy + dy
+                                  if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) continue
+                                  val color = pixels[y * bitmap.width + x]
+                                  val r = Color.red(color)
+                                  val g = Color.green(color)
+                                  val b = Color.blue(color)
+                                  val luminance = (r * 299 + g * 587 + b * 114) / 1000
+                                  when {
+                                      r > 70 && r > g * 1.18f && r > b * 1.15f -> red++
+                                      luminance < 105 -> dark++
+                                      else -> other++
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  return if (valid == 90) ManualSample(valid, red, dark, other) else null
+              }
+
               fun locate(bitmap: Bitmap): Board? {
                   if (bitmap.width < 240 || bitmap.height < 300) return null
                   val w = bitmap.width
@@ -300,6 +369,20 @@ jobs:
                                   }
 
                                   try {
+                                      val encodedCorners = getSharedPreferences("xiangqi", MODE_PRIVATE)
+                                          .getString("manual_board_corners", null)
+                                      val manualCorners = encodedCorners?.split(";")?.mapNotNull { item ->
+                                          val xy = item.split(",")
+                                          if (xy.size != 2) null else {
+                                              val x = xy[0].toFloatOrNull()
+                                              val y = xy[1].toFloatOrNull()
+                                              if (x == null || y == null) null else android.graphics.PointF(
+                                                  x * analysisBitmap.width / fullBitmap.width.toFloat(),
+                                                  y * analysisBitmap.height / fullBitmap.height.toFloat()
+                                              )
+                                          }
+                                      }?.takeIf { it.size == 4 }
+                                      val manualSample = manualCorners?.let { BoardVision.sampleManual(analysisBitmap, it) }
                                       val detected = BoardVision.locate(analysisBitmap)
                                       val scaledBoard = if (detected == null) null else {
                                           val sx = fullBitmap.width.toFloat() / analysisBitmap.width.toFloat()
@@ -324,8 +407,15 @@ jobs:
                                               board = scaledBoard,
                                               sourceWidth = fullBitmap.width,
                                               sourceHeight = fullBitmap.height,
-                                              message = message,
-                                              capturedAtMs = now
+                                              message = if (manualSample != null) {
+                                                  "$message · 手动采样${manualSample.intersections}/90点，红色特征像素${manualSample.redLikePixels}，暗色像素${manualSample.darkPixels}"
+                                              } else if (manualCorners != null) {
+                                                  "$message · 手动校准坐标超出图像范围"
+                                              } else {
+                                                  "$message · 尚未设置手动校准"
+                                              },
+                                              capturedAtMs = now,
+                                              manualSample = manualSample
                                           )
                                       )
                                       updateNotification(message)
@@ -506,7 +596,8 @@ jobs:
                   val sourceWidth: Int,
                   val sourceHeight: Int,
                   val message: String,
-                  val capturedAtMs: Long
+                  val capturedAtMs: Long,
+                  val manualSample: BoardVision.ManualSample? = null
               )
 
               private val mainHandler = Handler(Looper.getMainLooper())
