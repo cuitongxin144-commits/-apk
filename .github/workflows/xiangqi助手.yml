@@ -647,7 +647,8 @@ jobs:
                           drawReviewControls(canvas)
                           return
                       }
-                      CalibrationState.OFF -> Unit
+                      // 校准结束后隐藏覆盖网格；savedCorners 和 snapshot 仍保留供识别逻辑使用。
+                      CalibrationState.OFF -> return
                   }
 
                   val manual = savedCorners
