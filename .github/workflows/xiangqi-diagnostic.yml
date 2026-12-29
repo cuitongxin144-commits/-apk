@@ -31,38 +31,57 @@ jobs:
           mv app/src/main/assets/engine/pikafish app/src/main/jniLibs/arm64-v8a/libpikafish.so
           python3 - <<'PY'
           from pathlib import Path
+          import re
+
           p = Path("app/src/main/java/com/hxe/xiangqi/FloatingService.kt")
           s = p.read_text()
-          old = '              private lateinit var info: TextView\n'
-          assert s.count(old) == 1
-          s = s.replace(old, old + '              private lateinit var captureInfo: TextView\n', 1)
-          old = '                  full.addView(info)\n'
-          assert s.count(old) == 1
-          s = s.replace(old, old + '''
-          
-                            captureInfo = TextView(this).apply {
-                                setTextColor(Color.rgb(186, 220, 255))
-                                textSize = 10f
-                                setPadding(dp(2), dp(2), dp(2), dp(4))
-                                text = "采样状态：等待屏幕捕获"
-                            }
-                            full.addView(captureInfo)
-          ''', 1)
-          old = '                  BoardDetectionBus.listener = { snapshot ->\n                      boardOverlay?.updateSnapshot(snapshot)\n                  }'
-          assert s.count(old) == 1
-          s = s.replace(old, '''                  BoardDetectionBus.listener = { snapshot ->
-                      boardOverlay?.updateSnapshot(snapshot)
-                      captureInfo.text = snapshot.message
-                  }''', 1)
-          old = '                  BoardDetectionBus.latest?.let { snapshot ->\n                      boardOverlay?.updateSnapshot(snapshot)\n                  }'
-          assert s.count(old) == 1
-          s = s.replace(old, '''                  BoardDetectionBus.latest?.let { snapshot ->
-                      boardOverlay?.updateSnapshot(snapshot)
-                      captureInfo.text = snapshot.message
-                  }''', 1)
+
+          def sub_once(pattern, repl, label):
+              global s
+              s, n = re.subn(pattern, repl, s, count=1, flags=re.MULTILINE)
+              if n != 1:
+                  raise SystemExit(f"FloatingService patch failed: {label}; matches={n}")
+
+          # Match declarations independent of indentation or CRLF details.
+          sub_once(
+              r"^([ \\t]*)private lateinit var info: TextView[ \\t]*$",
+              r"\\1private lateinit var info: TextView\n\\1private lateinit var captureInfo: TextView",
+              "info field declaration"
+          )
+
+          sub_once(
+              r"^([ \\t]*)full\\.addView\\(info\\)[ \\t]*$",
+              r'''\\1full.addView(info)
+          \\1captureInfo = TextView(this).apply {
+          \\1    setTextColor(Color.rgb(186, 220, 255))
+          \\1    textSize = 10f
+          \\1    setPadding(dp(2), dp(2), dp(2), dp(4))
+          \\1    text = "采样状态：等待屏幕捕获"
+          \\1}
+          \\1full.addView(captureInfo)''',
+              "capture status view insertion"
+          )
+
+          sub_once(
+              r"^([ \\t]*)BoardDetectionBus\\.listener = \\{ snapshot ->\\s*\\n\\s*boardOverlay\\?\\.updateSnapshot\\(snapshot\\)\\s*\\n\\s*\\}",
+              r'''\\1BoardDetectionBus.listener = { snapshot ->
+          \\1    boardOverlay?.updateSnapshot(snapshot)
+          \\1    ui.post { if (root != null) captureInfo.text = snapshot.message }
+          \\1}''',
+              "live snapshot listener"
+          )
+
+          sub_once(
+              r"^([ \\t]*)BoardDetectionBus\\.latest\\?\\.let \\{ snapshot ->\\s*\\n\\s*boardOverlay\\?\\.updateSnapshot\\(snapshot\\)\\s*\\n\\s*\\}",
+              r'''\\1BoardDetectionBus.latest?.let { snapshot ->
+          \\1    boardOverlay?.updateSnapshot(snapshot)
+          \\1    captureInfo.text = snapshot.message
+          \\1}''',
+              "latest snapshot display"
+          )
+
           p.write_text(s)
-          PY
-          sed -i '/engine\/pikafish")/d' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
+          PY          sed -i '/engine\/pikafish")/d' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i 's|\.directory(bin\.parentFile)|.directory(File(context.filesDir, "engine"))|' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i "s|androidResources { noCompress += \['nnue'\] }|androidResources { noCompress += ['nnue'] }\n    packaging { jniLibs { useLegacyPackaging = true } }|" app/build.gradle
