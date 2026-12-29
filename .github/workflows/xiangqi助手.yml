@@ -1345,6 +1345,7 @@ jobs:
               private lateinit var engine: Pikafish
               private lateinit var board: BoardView
               private lateinit var info: TextView
+              private lateinit var captureInfo: TextView
               private lateinit var params: WindowManager.LayoutParams
               private lateinit var box: LinearLayout
               private lateinit var full: LinearLayout
@@ -1479,6 +1480,13 @@ jobs:
                   info.text = "点棋子再点落点即可走棋；走完自动给出推荐。"
                   full.addView(info)
 
+                  captureInfo = TextView(this)
+                  captureInfo.setTextColor(Color.rgb(186, 220, 255))
+                  captureInfo.textSize = 10f
+                  captureInfo.setPadding(dp(2), dp(2), dp(2), dp(4))
+                  captureInfo.text = "采样状态：等待屏幕捕获"
+                  full.addView(captureInfo)
+
                   val body = LinearLayout(this)
                   body.orientation = LinearLayout.VERTICAL
                   board = BoardView(this)
@@ -1562,9 +1570,11 @@ jobs:
                   wm?.addView(box, params)
                   BoardDetectionBus.listener = { snapshot ->
                       boardOverlay?.updateSnapshot(snapshot)
+                      ui.post { if (root != null) captureInfo.text = snapshot.message }
                   }
                   BoardDetectionBus.latest?.let { snapshot ->
                       boardOverlay?.updateSnapshot(snapshot)
+                      captureInfo.text = snapshot.message
                   }
                   analyse()
               }
