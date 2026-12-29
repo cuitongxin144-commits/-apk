@@ -29,44 +29,40 @@ jobs:
           echo "kotlin.jvm.target.validation.mode=warning" >> gradle.properties
           mkdir -p app/src/main/jniLibs/arm64-v8a
           mv app/src/main/assets/engine/pikafish app/src/main/jniLibs/arm64-v8a/libpikafish.so
-          D=app/src/main/java/com/hxe/xiangqi
           python3 - <<'PY'
           from pathlib import Path
+          import re
+
           p = Path("app/src/main/java/com/hxe/xiangqi/FloatingService.kt")
           s = p.read_text()
-          old = '              private lateinit var info: TextView\n'
-          new = old + '              private lateinit var captureInfo: TextView\n'
-          assert s.count(old) == 1, "FloatingService info field anchor not found uniquely"
-          s = s.replace(old, new, 1)
-          old = '                  full.addView(info)\n'
-          new = old + '''
-          
-                            captureInfo = TextView(this).apply {
-                                setTextColor(Color.rgb(186, 220, 255))
-                                textSize = 10f
-                                setPadding(dp(2), dp(2), dp(2), dp(4))
-                                text = "采样状态：等待屏幕捕获"
-                            }
-                            full.addView(captureInfo)
-          '''
-          assert s.count(old) == 1, "FloatingService info layout anchor not found uniquely"
-          s = s.replace(old, new, 1)
-          old = '                  BoardDetectionBus.listener = { snapshot ->\n                      boardOverlay?.updateSnapshot(snapshot)\n                  }'
-          new = '''                  BoardDetectionBus.listener = { snapshot ->
-                      boardOverlay?.updateSnapshot(snapshot)
-                      captureInfo.text = snapshot.message
-                  }'''
-          assert s.count(old) == 1, "BoardDetectionBus listener anchor not found uniquely"
-          s = s.replace(old, new, 1)
-          old = '                  BoardDetectionBus.latest?.let { snapshot ->\n                      boardOverlay?.updateSnapshot(snapshot)\n                  }'
-          new = '''                  BoardDetectionBus.latest?.let { snapshot ->
-                      boardOverlay?.updateSnapshot(snapshot)
-                      captureInfo.text = snapshot.message
-                  }'''
-          assert s.count(old) == 1, "latest snapshot anchor not found uniquely"
-          s = s.replace(old, new, 1)
+
+          def sub_once(pattern, repl, label):
+              global s
+              s, n = re.subn(pattern, repl, s, count=1, flags=re.MULTILINE)
+              if n != 1:
+                  raise SystemExit(f"FloatingService patch failed: {label}; matches={n}")
+
+          sub_once(
+              r"^([ \t]*)private lateinit var info: TextView[ \t]*$",
+              lambda m: m.group(1) + "private lateinit var info: TextView\n" + m.group(1) + "private lateinit var captureInfo: TextView",
+              "info field declaration"
+          )
+          sub_once(
+              r"^([ \t]*)full\.addView\(info\)[ \t]*$",
+              lambda m: m.group(1) + "full.addView(info)\n" + m.group(1) + "captureInfo = TextView(this).apply {\n" + m.group(1) + "    setTextColor(Color.rgb(186, 220, 255))\n" + m.group(1) + "    textSize = 10f\n" + m.group(1) + "    setPadding(dp(2), dp(2), dp(2), dp(4))\n" + m.group(1) + "    text = \"采样状态：等待屏幕捕获\"\n" + m.group(1) + "}\n" + m.group(1) + "full.addView(captureInfo)",
+              "capture status view insertion"
+          )
+          sub_once(
+              r"^([ \t]*)BoardDetectionBus\.listener = \{ snapshot ->\s*\n\s*boardOverlay\?\.updateSnapshot\(snapshot\)\s*\n\s*\}",
+              lambda m: m.group(1) + "BoardDetectionBus.listener = { snapshot ->\n" + m.group(1) + "    boardOverlay?.updateSnapshot(snapshot)\n" + m.group(1) + "    ui.post { if (root != null) captureInfo.text = snapshot.message }\n" + m.group(1) + "}",
+              "live snapshot listener"
+          )
+          sub_once(
+              r"^([ \t]*)BoardDetectionBus\.latest\?\.let \{ snapshot ->\s*\n\s*boardOverlay\?\.updateSnapshot\(snapshot\)\s*\n\s*\}",
+              lambda m: m.group(1) + "BoardDetectionBus.latest?.let { snapshot ->\n" + m.group(1) + "    boardOverlay?.updateSnapshot(snapshot)\n" + m.group(1) + "    captureInfo.text = snapshot.message\n" + m.group(1) + "}",
+              "latest snapshot display"
+          )
           p.write_text(s)
-          print("Added a dedicated capture diagnostic line without re-enabling the overlay grid.")
           PY
           sed -i '/engine\/pikafish")/d' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
           sed -i 's|val bin = File(dir, "pikafish")|val bin = File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")|' app/src/main/java/com/hxe/xiangqi/Pikafish.kt
