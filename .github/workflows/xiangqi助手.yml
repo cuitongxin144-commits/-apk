@@ -163,7 +163,8 @@ jobs:
           EOF_KT
           cat > $D/ScreenCaptureService.kt <<'EOF_KT'
           package com.hxe.xiangqi
-          
+
+          import android.app.Activity
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
@@ -171,6 +172,8 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
           import android.media.Image
@@ -181,8 +184,13 @@ jobs:
           import android.os.Handler
           import android.os.HandlerThread
           import android.os.IBinder
-          import android.util.DisplayMetrics
-          
+          import android.os.SystemClock
+          import kotlin.math.max
+
+          /**
+           * 屏幕捕获 -> RGBA像素 -> Bitmap -> BoardVision -> BoardDetectionBus。
+           * 所有识别均在本机完成，不上传截图。
+           */
           class ScreenCaptureService : Service() {
               companion object {
                   const val ACTION_START = "com.hxe.xiangqi.action.START_CAPTURE"
@@ -191,27 +199,31 @@ jobs:
                   const val EXTRA_RESULT_DATA = "capture_result_data"
                   private const val CHANNEL_ID = "xiangqi_screen_capture"
                   private const val NOTIFICATION_ID = 8
+                  private const val FRAME_INTERVAL_MS = 700L
+                  private const val MAX_ANALYSIS_DIMENSION = 960
               }
-          
+
               private var projection: MediaProjection? = null
               private var virtualDisplay: VirtualDisplay? = null
               private var imageReader: ImageReader? = null
               private var workerThread: HandlerThread? = null
               private var workerHandler: Handler? = null
-              @Volatile private var firstFrameReceived = false
-              private var releasing = false
               private var projectionCallback: MediaProjection.Callback? = null
-          
+              @Volatile private var releasing = false
+              private var lastAnalysisAt = 0L
+              private var captureWidth = 0
+              private var captureHeight = 0
+
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   if (intent?.action == ACTION_STOP) {
+                      releaseResources(stopProjection = true)
                       stopSelf()
                       return START_NOT_STICKY
                   }
-          
-                  // A MediaProjection token is single-use. Never create a second projection
-                  // from the same service instance or reuse an old authorization Intent.
+
+                  // 一个 Service 实例只创建一次 MediaProjection，避免重复消费授权令牌。
                   if (projection != null) return START_NOT_STICKY
-          
+
                   val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
                   @Suppress("DEPRECATION")
                   val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
@@ -219,75 +231,173 @@ jobs:
                   } else {
                       intent?.getParcelableExtra(EXTRA_RESULT_DATA)
                   }
-          
-                  if (resultCode != android.app.Activity.RESULT_OK || resultData == null) {
+
+                  if (resultCode != Activity.RESULT_OK || resultData == null) {
+                      BoardDetectionBus.clear("没有取得屏幕捕获授权")
                       stopSelf()
                       return START_NOT_STICKY
                   }
-          
+
                   createNotificationChannel()
                   startCaptureForeground("正在启动屏幕捕获…")
-          
+
                   try {
                       val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                       val activeProjection = manager.getMediaProjection(resultCode, resultData)
+                          ?: throw IllegalStateException("MediaProjection 创建失败")
                       projection = activeProjection
-          
+
                       projectionCallback = object : MediaProjection.Callback() {
                           override fun onStop() {
-                              // Android/system/user stopped projection.
+                              BoardDetectionBus.clear("屏幕捕获已停止")
                               releaseResources(stopProjection = false)
                               stopSelf()
                           }
                       }
                       activeProjection.registerCallback(projectionCallback!!, Handler(mainLooper))
-          
+
                       val metrics = resources.displayMetrics
-                      val width = metrics.widthPixels
-                      val height = metrics.heightPixels
+                      captureWidth = metrics.widthPixels
+                      captureHeight = metrics.heightPixels
                       val densityDpi = metrics.densityDpi
-          
+
                       workerThread = HandlerThread("XiangqiScreenCapture").also { it.start() }
                       workerHandler = Handler(workerThread!!.looper)
-                      imageReader = ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
+
+                      imageReader = ImageReader.newInstance(
+                          captureWidth,
+                          captureHeight,
+                          android.graphics.PixelFormat.RGBA_8888,
+                          2
+                      )
+
                       imageReader!!.setOnImageAvailableListener({ reader ->
                           var image: Image? = null
                           try {
-                              image = reader.acquireLatestImage()
-                              if (image != null && !firstFrameReceived) {
-                                  firstFrameReceived = true
-                                  updateNotification("屏幕捕获正常：${image.width}×${image.height}")
+                              image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                              val now = SystemClock.elapsedRealtime()
+                              if (now - lastAnalysisAt < FRAME_INTERVAL_MS) {
+                                  return@setOnImageAvailableListener
                               }
-                          } catch (_: Exception) {
-                              // A dropped frame is harmless; the next frame will be tried.
+                              lastAnalysisAt = now
+
+                              val fullBitmap = imageToBitmap(image)
+                              try {
+                                  val ratio = minOf(
+                                      1f,
+                                      MAX_ANALYSIS_DIMENSION.toFloat() /
+                                          max(fullBitmap.width, fullBitmap.height).toFloat()
+                                  )
+                                  val analysisBitmap = if (ratio < 1f) {
+                                      Bitmap.createScaledBitmap(
+                                          fullBitmap,
+                                          max(1, (fullBitmap.width * ratio).toInt()),
+                                          max(1, (fullBitmap.height * ratio).toInt()),
+                                          true
+                                      )
+                                  } else {
+                                      fullBitmap
+                                  }
+
+                                  try {
+                                      val detected = BoardVision.locate(analysisBitmap)
+                                      val scaledBoard = if (detected == null) null else {
+                                          val sx = fullBitmap.width.toFloat() / analysisBitmap.width.toFloat()
+                                          val sy = fullBitmap.height.toFloat() / analysisBitmap.height.toFloat()
+                                          BoardVision.Board(
+                                              left = (detected.left * sx).toInt(),
+                                              top = (detected.top * sy).toInt(),
+                                              right = (detected.right * sx).toInt(),
+                                              bottom = (detected.bottom * sy).toInt(),
+                                              xLines = detected.xLines.map { (it * sx).toInt() },
+                                              yLines = detected.yLines.map { (it * sy).toInt() },
+                                              confidence = detected.confidence
+                                          )
+                                      }
+                                      val message = if (scaledBoard != null) {
+                                          "已定位棋盘  置信度 ${(scaledBoard.confidence * 100).toInt()}%"
+                                      } else {
+                                          "正在捕获屏幕 · 暂未找到棋盘"
+                                      }
+                                      BoardDetectionBus.publish(
+                                          BoardDetectionBus.Snapshot(
+                                              board = scaledBoard,
+                                              sourceWidth = fullBitmap.width,
+                                              sourceHeight = fullBitmap.height,
+                                              message = message,
+                                              capturedAtMs = now
+                                          )
+                                      )
+                                      updateNotification(message)
+                                  } finally {
+                                      if (analysisBitmap !== fullBitmap) analysisBitmap.recycle()
+                                  }
+                              } finally {
+                                  fullBitmap.recycle()
+                              }
+                          } catch (e: Exception) {
+                              BoardDetectionBus.publish(
+                                  BoardDetectionBus.Snapshot(
+                                      null, captureWidth, captureHeight,
+                                      "图像识别异常：${e.javaClass.simpleName}",
+                                      SystemClock.elapsedRealtime()
+                                  )
+                              )
                           } finally {
                               image?.close()
                           }
                       }, workerHandler)
-          
+
                       virtualDisplay = activeProjection.createVirtualDisplay(
                           "XiangqiScreenCapture",
-                          width,
-                          height,
+                          captureWidth,
+                          captureHeight,
                           densityDpi,
                           DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                           imageReader!!.surface,
                           null,
                           workerHandler
-                      )
-          
-                      if (virtualDisplay == null) {
-                          throw IllegalStateException("VirtualDisplay 创建失败")
-                      }
+                      ) ?: throw IllegalStateException("VirtualDisplay 创建失败")
+
+                      BoardDetectionBus.clear("屏幕捕获已启动，正在寻找棋盘…")
                   } catch (e: Exception) {
+                      BoardDetectionBus.clear("屏幕捕获启动失败：${e.javaClass.simpleName}")
                       updateNotification("屏幕捕获启动失败：${e.javaClass.simpleName}")
                       releaseResources(stopProjection = true)
                       stopSelf()
                   }
-          
+
                   return START_NOT_STICKY
               }
-          
+
+              /**
+               * ImageReader RGBA_8888 的每行可能有 padding。
+               * 必须使用 rowStride / pixelStride，不能把 buffer 直接当紧密排列的ARGB数组。
+               */
+              private fun imageToBitmap(image: Image): Bitmap {
+                  val plane = image.planes[0]
+                  val buffer = plane.buffer
+                  val pixelStride = plane.pixelStride
+                  val rowStride = plane.rowStride
+                  val width = image.width
+                  val height = image.height
+                  val pixels = IntArray(width * height)
+
+                  for (y in 0 until height) {
+                      val rowStart = y * rowStride
+                      for (x in 0 until width) {
+                          val offset = rowStart + x * pixelStride
+                          val r = buffer.get(offset).toInt() and 0xff
+                          val g = buffer.get(offset + 1).toInt() and 0xff
+                          val b = buffer.get(offset + 2).toInt() and 0xff
+                          val a = if (pixelStride >= 4) buffer.get(offset + 3).toInt() and 0xff else 0xff
+                          pixels[y * width + x] = Color.argb(a, r, g, b)
+                      }
+                  }
+
+                  return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+              }
+
               private fun createNotificationChannel() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       val manager = getSystemService(NotificationManager::class.java)
@@ -300,7 +410,7 @@ jobs:
                       manager.createNotificationChannel(channel)
                   }
               }
-          
+
               private fun buildNotification(message: String): Notification {
                   return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       Notification.Builder(this, CHANNEL_ID)
@@ -319,7 +429,7 @@ jobs:
                           .build()
                   }
               }
-          
+
               private fun startCaptureForeground(message: String) {
                   val notification = buildNotification(message)
                   if (Build.VERSION.SDK_INT >= 29) {
@@ -332,22 +442,22 @@ jobs:
                       startForeground(NOTIFICATION_ID, notification)
                   }
               }
-          
+
               private fun updateNotification(message: String) {
-                  val manager = getSystemService(NotificationManager::class.java)
-                  manager.notify(NOTIFICATION_ID, buildNotification(message))
+                  getSystemService(NotificationManager::class.java)
+                      .notify(NOTIFICATION_ID, buildNotification(message))
               }
-          
+
               private fun releaseResources(stopProjection: Boolean) {
                   if (releasing) return
                   releasing = true
-          
+
                   try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
                   try { virtualDisplay?.release() } catch (_: Exception) {}
                   virtualDisplay = null
                   try { imageReader?.close() } catch (_: Exception) {}
                   imageReader = null
-          
+
                   val oldProjection = projection
                   projection = null
                   if (oldProjection != null) {
@@ -359,13 +469,14 @@ jobs:
                           try { oldProjection.stop() } catch (_: Exception) {}
                       }
                   }
-          
+
                   try { workerThread?.quitSafely() } catch (_: Exception) {}
                   workerThread = null
                   workerHandler = null
               }
-          
+
               override fun onDestroy() {
+                  BoardDetectionBus.clear("屏幕捕获服务已关闭")
                   releaseResources(stopProjection = true)
                   if (Build.VERSION.SDK_INT >= 24) {
                       stopForeground(STOP_FOREGROUND_REMOVE)
@@ -375,8 +486,133 @@ jobs:
                   }
                   super.onDestroy()
               }
-          
+
               override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF_KT
+          cat > $D/BoardDetectionBus.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.os.Handler
+          import android.os.Looper
+
+          /**
+           * 同一 Android 进程内传递屏幕识别结果。
+           * 不传递 Bitmap，避免大图跨线程/跨服务持有。
+           */
+          object BoardDetectionBus {
+              data class Snapshot(
+                  val board: BoardVision.Board?,
+                  val sourceWidth: Int,
+                  val sourceHeight: Int,
+                  val message: String,
+                  val capturedAtMs: Long
+              )
+
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              @Volatile
+              var latest: Snapshot? = null
+                  private set
+
+              @Volatile
+              var listener: ((Snapshot) -> Unit)? = null
+
+              fun publish(snapshot: Snapshot) {
+                  latest = snapshot
+                  mainHandler.post {
+                      listener?.invoke(snapshot)
+                  }
+              }
+
+              fun clear(message: String = "等待屏幕捕获") {
+                  publish(
+                      Snapshot(
+                          board = null,
+                          sourceWidth = 0,
+                          sourceHeight = 0,
+                          message = message,
+                          capturedAtMs = android.os.SystemClock.elapsedRealtime()
+                      )
+                  )
+              }
+          }
+          EOF_KT
+          cat > $D/BoardOverlayView.kt <<'EOF_KT'
+          package com.hxe.xiangqi
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.View
+          import kotlin.math.max
+
+          /**
+           * 透明、不可触摸的全屏覆盖层。
+           * 只绘制识别到的棋盘网格，不拦截天天象棋的触摸操作。
+           */
+          class BoardOverlayView(context: Context) : View(context) {
+              @Volatile
+              private var snapshot: BoardDetectionBus.Snapshot? = null
+
+              private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.rgb(40, 220, 105)
+                  style = Paint.Style.STROKE
+                  strokeWidth = 2.2f * resources.displayMetrics.density
+              }
+              private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.rgb(40, 220, 105)
+                  style = Paint.Style.FILL
+              }
+              private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  textSize = 13f * resources.displayMetrics.scaledDensity
+                  style = Paint.Style.FILL
+                  setShadowLayer(4f, 1f, 1f, Color.BLACK)
+              }
+
+              fun updateSnapshot(value: BoardDetectionBus.Snapshot) {
+                  snapshot = value
+                  postInvalidate()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val state = snapshot ?: return
+                  val board = state.board
+
+                  // 状态提示固定在安全区域顶部，不绘制背景，保持透明。
+                  canvas.drawText(state.message, 12f * resources.displayMetrics.density,
+                      30f * resources.displayMetrics.density, textPaint)
+
+                  if (board == null || state.sourceWidth <= 0 || state.sourceHeight <= 0) return
+
+                  val scaleX = width.toFloat() / state.sourceWidth.toFloat()
+                  val scaleY = height.toFloat() / state.sourceHeight.toFloat()
+                  val left = board.left * scaleX
+                  val right = board.right * scaleX
+                  val top = board.top * scaleY
+                  val bottom = board.bottom * scaleY
+
+                  // 先画外框，再画9条纵线、10条横线。
+                  canvas.drawRect(left, top, right, bottom, linePaint)
+                  board.xLines.forEach { x ->
+                      val px = x * scaleX
+                      canvas.drawLine(px, top, px, bottom, linePaint)
+                  }
+                  board.yLines.forEach { y ->
+                      val py = y * scaleY
+                      canvas.drawLine(left, py, right, py, linePaint)
+                  }
+
+                  val radius = max(2.5f, 3.2f * resources.displayMetrics.density)
+                  for (y in board.yLines) {
+                      for (x in board.xLines) {
+                          canvas.drawCircle(x * scaleX, y * scaleY, radius, pointPaint)
+                      }
+                  }
+              }
           }
           EOF_KT
           P=$D/Pikafish.kt
@@ -782,10 +1018,12 @@ jobs:
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.provider.Settings
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
           import android.view.ViewGroup
+          import android.view.ViewGroup.LayoutParams
           import android.view.WindowManager
           import android.widget.LinearLayout
           import android.widget.TextView
@@ -802,6 +1040,8 @@ jobs:
               private lateinit var box: LinearLayout
               private lateinit var full: LinearLayout
               private lateinit var mini: TextView
+              private var boardOverlay: BoardOverlayView? = null
+              private var boardOverlayParams: WindowManager.LayoutParams? = null
               private val ui = Handler(Looper.getMainLooper())
               private val pool = Executors.newSingleThreadExecutor()
               private val history = ArrayList<String>()
@@ -844,6 +1084,41 @@ jobs:
 
                   engine = Pikafish(applicationContext)
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  if (Settings.canDrawOverlays(this)) {
+                      try {
+                          val overlayType = if (Build.VERSION.SDK_INT >= 26) {
+                              WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          } else {
+                              @Suppress("DEPRECATION")
+                              WindowManager.LayoutParams.TYPE_PHONE
+                          }
+                          val overlayFlags =
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+                          val overlay = BoardOverlayView(this)
+                          val overlayLp = WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              overlayType,
+                              overlayFlags,
+                              PixelFormat.TRANSLUCENT
+                          ).apply {
+                              gravity = Gravity.TOP or Gravity.START
+                          }
+
+                          // 必须先添加透明网格层，再添加可交互的助手面板，
+                          // 这样助手面板会显示在网格层上方。
+                          wm?.addView(overlay, overlayLp)
+                          boardOverlay = overlay
+                          boardOverlayParams = overlayLp
+                      } catch (_: Exception) {
+                          boardOverlay = null
+                          boardOverlayParams = null
+                      }
+                  }
                   curFen = prefs.getString("fen", Position.START) ?: Position.START
 
                   box = LinearLayout(this)
@@ -948,6 +1223,12 @@ jobs:
                       }
                   }
                   wm?.addView(box, params)
+                  BoardDetectionBus.listener = { snapshot ->
+                      boardOverlay?.updateSnapshot(snapshot)
+                  }
+                  BoardDetectionBus.latest?.let { snapshot ->
+                      boardOverlay?.updateSnapshot(snapshot)
+                  }
                   analyse()
               }
 
@@ -1028,6 +1309,13 @@ jobs:
 
               override fun onDestroy() {
                   gen++
+                  BoardDetectionBus.listener = null
+                  try {
+                      boardOverlay?.let { view -> wm?.removeView(view) }
+                  } catch (_: Exception) {
+                  }
+                  boardOverlay = null
+                  boardOverlayParams = null
                   pool.shutdownNow()
                   try { root?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   root = null
